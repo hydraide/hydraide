@@ -73,6 +73,11 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 - [x] 1b.3 `Uint32SliceDelete`: after the loop, with no guard held, destroy the swamp through
       `DestroyIfEmpty` when it became empty (zero write interval and non-zero alike). Test: emptied swamp is
       gone (`IsExistSwamp` false, no `.hyd` left) and a racing push is never lost.
+- [ ] 1b.5 Zero write interval: a racing Uint32SlicePush and Uint32SliceDelete can lose an update after reload
+      (seen without any destroy). Find the cause, check on `main` whether it is pre-existing or from this branch,
+      fix with a test that fails on the old code.
+- [ ] 1b.6 Gateway `Delete` with several keys: if a mid-loop `DestroyIfEmpty` ends in a close (a racing write
+      kept the swamp alive), later keys must not be reported deleted while they stay on disk.
 - [ ] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
 
 ## Phase 3: verification
