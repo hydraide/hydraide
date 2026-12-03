@@ -44,15 +44,15 @@ empty during every server restart or upgrade.
 
 ## Phase 2: small error-handling and doc fixes
 
-- [ ] 2.1 `hydra.IsExistSwamp` (hydra.go ~576): an `os.Stat` error on `.hyd` other than not-exist must be
+- [x] 2.1 `hydra.IsExistSwamp` (hydra.go ~576): an `os.Stat` error on `.hyd` other than not-exist must be
       returned as an error (today it falls through to the V1 folder check). Test with an unreadable path
       if feasible, otherwise a filesystem seam.
-- [ ] 2.2 `Uint32SliceIsValueExist` (gateway.go ~2061): do not ignore the `Uint32SliceGetAll` error
+- [x] 2.2 `Uint32SliceIsValueExist` (gateway.go ~2061): do not ignore the `Uint32SliceGetAll` error
       (a key with other content must not read as "value not present"); return the proper error code. Test.
-- [ ] 2.3 `Count` (gateway.go ~1455): the `codes.NotFound` check is dead (`checkSwampName` never returns it).
+- [x] 2.3 `Count` (gateway.go ~1455): the `codes.NotFound` check is dead (`checkSwampName` never returns it).
       Remove it or replace it with a comment stating the real contract. Do NOT change behaviour
       (missing swamp → FailedPrecondition → SDK `ErrCodeSwampNotFound`).
-- [ ] 2.4 `app/server/server/server.go`: the `Stop()` doc comment and the interceptor allowlist comment say
+- [x] 2.4 `app/server/server/server.go`: the `Stop()` doc comment and the interceptor allowlist comment say
       "reads keep flowing during the drain". In practice every swamp read gets `Unavailable` once the
       flag is set. Make the comments true.
 - [ ] 2.5 Ask Péter (4-part question format) whether reads SHOULD keep flowing during the drain
