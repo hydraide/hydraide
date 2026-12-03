@@ -2,7 +2,7 @@
 
 **Started:** 2026-12-03
 **Finished:** —
-**Status:** In progress (phase 0 done on branch `fix/swamp-exist-error-not-not-found`)
+**Status:** In progress (phases 0-3 done on branch `fix/swamp-exist-error-not-not-found`, not pushed; 2.5 and phases 4-5 wait for Péter)
 **Approved by Péter (2026-12-03):** fix everything below and ship it in one server release.
 Push, tag/release and the live fleet upgrade each still need Péter's explicit yes at that step.
 
@@ -60,12 +60,12 @@ empty during every server restart or upgrade.
 
 ## Phase 3: verification
 
-- [ ] 3.1 Tests of the touched packages: `./app/server/gateway/... ./app/core/hydra/... ./sdk/go/hydraidego/...`,
+- [x] 3.1 Tests of the touched packages: `./app/server/gateway/... ./app/core/hydra/... ./sdk/go/hydraidego/...`,
       always core-limited: run the Trendizz wrapper `~/development/trendizz-monorepo/cmd/go-local.sh test -count=1 <pkgs>`
       from this repo root (it shares the machine-wide lock). Check `uptime` first, wait above load 20.
       Plus `go vet` (through the same wrapper) and `gofmt -l` on touched files.
-- [ ] 3.2 Independent review by a separate agent on the whole branch diff vs `main`; it fixes what it finds.
-- [ ] 3.3 A short `docs/bugs/` entry or release-note paragraph for users: affected versions
+- [x] 3.2 Independent review by a separate agent on the whole branch diff vs `main`; it fixes what it finds.
+- [x] 3.3 A short `docs/bugs/` entry or release-note paragraph for users: affected versions
       (server v3.12.0 to v3.19.10), upgrading the server is enough, SDK unchanged.
 
 ## Phase 4: merge + release (Péter's yes per step)
