@@ -1933,6 +1933,16 @@ func (g Gateway) Uint32SliceDelete(ctx context.Context, in *hydrapb.Uint32SliceD
 			guardID := treasureObj.StartTreasureGuard(true)
 			defer treasureObj.ReleaseTreasureGuard(guardID)
 
+			// Another call may have deleted the key while this one waited for
+			// the guard. The object is then detached from the swamp with its
+			// content cleared: saving it would re-create the key with no
+			// content. The key is gone, so there is nothing to delete from.
+			// While the guard is held the key cannot be deleted, so this check
+			// stays true for the rest of the closure.
+			if current, err := swampObj.GetTreasure(pair.GetKey()); err != nil || current != treasureObj {
+				return
+			}
+
 			if err := treasureObj.Uint32SliceDelete(pair.GetValues()); err != nil {
 				errorsWhileDelete = append(errorsWhileDelete, err.Error())
 			}

@@ -263,3 +263,69 @@ func TestGateway_Uint32SliceIsValueExist_PresentAndAbsent(t *testing.T) {
 		require.Equal(t, tc.want, resp.GetIsExist(), "value %d", tc.value)
 	}
 }
+
+// TestGateway_Uint32SliceDelete_KeyDeletedWhileWaitingStaysDeleted covers a
+// Uint32SliceDelete that looked the treasure up and then waited for its guard
+// while another call deleted the key. The handler then held a detached
+// treasure (content cleared by the delete): the size read failed, it saved
+// the detached treasure, which re-created the key with no content, and it
+// reported an error for a key that was simply gone. Deleting values from a
+// key that no longer exists must be a no-op that leaves the key deleted.
+//
+// The test holds the treasure guard while the handler starts, so the handler
+// blocks on the guard after its lookup, then deletes the key under that guard
+// and releases it. If the handler has not reached its lookup by the time the
+// key is deleted, it finds no key and the iteration passes without exercising
+// the race; the repetitions make that irrelevant under normal load.
+func TestGateway_Uint32SliceDelete_KeyDeletedWhileWaitingStaysDeleted(t *testing.T) {
+	rig := newStreamVigilRig(t, "u32-delete-detached", "realm", "sw-1")
+	ctx := context.Background()
+	hydraInterface := rig.gw.ZeusInterface.GetHydra()
+
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("k-%d", i)
+
+		_, err := rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{
+			IslandID:  rig.islandID,
+			SwampName: rig.swampName,
+			KeySlicePairs: []*hydrapb.KeySlicePair{
+				{Key: key, Values: []uint32{1, 2, 3}},
+				// keeps the swamp non-empty across iterations
+				{Key: "keep", Values: []uint32{9}},
+			},
+		})
+		require.NoError(t, err)
+
+		swampObj, err := hydraInterface.SummonSwamp(ctx, rig.islandID, name.Load(rig.swampName))
+		require.NoError(t, err)
+		swampObj.BeginVigil()
+		treasureObj, err := swampObj.GetTreasure(key)
+		require.NoError(t, err)
+		guardID := treasureObj.StartTreasureGuard(true)
+
+		done := make(chan error, 1)
+		go func() {
+			_, delErr := rig.gw.Uint32SliceDelete(ctx, &hydrapb.Uint32SliceDeleteRequest{
+				IslandID:      rig.islandID,
+				SwampName:     rig.swampName,
+				KeySlicePairs: []*hydrapb.KeySlicePair{{Key: key, Values: []uint32{1}}},
+			})
+			done <- delErr
+		}()
+
+		// let the handler look the treasure up and block on the guard
+		time.Sleep(50 * time.Millisecond)
+		require.NoError(t, swampObj.DeleteTreasureGuarded(treasureObj, guardID))
+		treasureObj.ReleaseTreasureGuard(guardID)
+		swampObj.CeaseVigil()
+
+		select {
+		case delErr := <-done:
+			require.NoError(t, delErr, "iteration %d: values deleted from a gone key must not be an error", i)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: Uint32SliceDelete did not return (deadlock)", i)
+		}
+
+		require.False(t, getUint32Treasure(t, rig, key).GetIsExist(), "iteration %d: the deleted key came back", i)
+	}
+}
