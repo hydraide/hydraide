@@ -30,16 +30,16 @@ empty during every server restart or upgrade.
 
 ## Phase 1: Uint32SliceDelete deadlock (HIGH, pre-existing)
 
-- [ ] 1.1 Reproduce with a test: a Uint32SliceDelete that empties a slice must delete the key and return.
+- [x] 1.1 Reproduce with a test: a Uint32SliceDelete that empties a slice must delete the key and return.
       Today it hangs forever: `gateway.go` ~1963 calls `swampObj.DeleteTreasure` while the handler still
       holds the treasure guard taken at ~1942; `deleteHandler` (swamp.go ~2937) waits for the same guard.
       The hang holds safeops `LockSystem` and the vigil and blocks the chronicler writer, so the swamp
       cannot flush and graceful shutdown can hang. The test needs a timeout so a regression fails, not hangs.
-- [ ] 1.2 Fix: delete under the guard already held (e.g. a guarded delete in the swamp package such as
+- [x] 1.2 Fix: delete under the guard already held (e.g. a guarded delete in the swamp package such as
       `DeleteTreasureGuarded(key, guardID)`, or reuse the internal delete path without re-acquiring).
       Do NOT release the guard and then delete: a concurrent push could land in between and be deleted.
-- [ ] 1.3 Concurrency test: a push racing the emptying delete never loses the pushed value.
-- [ ] 1.4 Grep the gateway and swamp packages for any other "call a guard-taking swamp method while
+- [x] 1.3 Concurrency test: a push racing the emptying delete never loses the pushed value.
+- [x] 1.4 Grep the gateway and swamp packages for any other "call a guard-taking swamp method while
       holding the guard" pattern; fix or list.
 
 ## Phase 2: small error-handling and doc fixes
@@ -87,4 +87,5 @@ empty during every server restart or upgrade.
 
 | Date | Planned | Done | Why |
 |---|---|---|---|
-| | | | |
+| 2026-12-03 | 1.2: delete the emptied treasure under the held guard | `Swamp.DeleteTreasureGuarded`; it does NOT destroy the swamp when the last key goes, unlike `DeleteTreasure` | `Destroy` waits for every vigil while the handler still holds the guard a concurrent push (with a vigil) may wait for: a new deadlock. Destroying after the guard release would delete a racing push's value with the files. An emptied swamp now stays (empty) until idle close. Emptying has hung since this code existed, so no working behaviour changes. |
+| 2026-12-03 | 1.2: keep `Save` then delete | Delete before any `Save` when the slice is empty | With a zero write interval `SaveFunction` releases the guard, so the delete ran unguarded, skipped the delete marker and the key came back on reload (test `..._ZeroWriteIntervalDeleteSurvivesReload`). |
