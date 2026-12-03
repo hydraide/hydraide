@@ -55,8 +55,25 @@ empty during every server restart or upgrade.
 - [x] 2.4 `app/server/server/server.go`: the `Stop()` doc comment and the interceptor allowlist comment say
       "reads keep flowing during the drain". In practice every swamp read gets `Unavailable` once the
       flag is set. Make the comments true.
-- [ ] 2.5 Ask Péter (4-part question format) whether reads SHOULD keep flowing during the drain
+- [x] 2.5 Ask Péter (4-part question format) whether reads SHOULD keep flowing during the drain
       (serve open swamps until hydra.GracefulStop starts). Not part of this release unless he says so.
+
+## Phase 1b: safe destroy of emptied swamps (Péter, 2026-12-03: no empty swamp may be left behind)
+
+Why: every auto-destroy path (`DeleteTreasure`, the shift paths, `CloneAndDeleteTreasuresByKeys`,
+`CloneAndDeleteExpiredTreasures`) calls `Destroy()` when the count hits 0. `Destroy` sets closing, waits
+for the active vigils, then deletes the files without re-checking the count: a writer that got the swamp
+before closing=1 saves into it, gets success, and its value is deleted with the files.
+Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; Péter wants no garbage left.
+
+- [ ] 1b.1 Test that reproduces the race on the current code (write lands during Destroy's vigil drain,
+      value lost after reload). Must fail now, pass after the fix; no flakiness.
+- [ ] 1b.2 `DestroyIfEmpty`: like `Destroy`, but after the vigil drain and under `s.mu` re-check the count;
+      0 → destroy, otherwise a normal close with flush (no data loss). Use it in every auto-destroy path.
+- [ ] 1b.3 `Uint32SliceDelete`: after the loop, with no guard held, destroy the swamp through
+      `DestroyIfEmpty` when it became empty (zero write interval and non-zero alike). Test: emptied swamp is
+      gone (`IsExistSwamp` false, no `.hyd` left) and a racing push is never lost.
+- [ ] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
 
 ## Phase 3: verification
 
@@ -88,4 +105,5 @@ empty during every server restart or upgrade.
 | Date | Planned | Done | Why |
 |---|---|---|---|
 | 2026-12-03 | 1.2: delete the emptied treasure under the held guard | `Swamp.DeleteTreasureGuarded`; it does NOT destroy the swamp when the last key goes, unlike `DeleteTreasure` | `Destroy` waits for every vigil while the handler still holds the guard a concurrent push (with a vigil) may wait for: a new deadlock. Destroying after the guard release would delete a racing push's value with the files. An emptied swamp now stays (empty) until idle close. Emptying has hung since this code existed on swamps with a non-zero write interval or in memory; with a zero write interval it worked and destroyed the emptied swamp, which no longer happens (review 3.2: open question for Péter). |
+| 2026-12-03 | 2.5: ask about serving reads during the drain | Péter: keep refusing (`Unavailable`, SDK retries); comments already say so | Retrying gives correct results; serving would only save latency at shutdown risk. |
 | 2026-12-03 | 1.2: keep `Save` then delete | Delete before any `Save` when the slice is empty | With a zero write interval `SaveFunction` releases the guard, so the delete ran unguarded, skipped the delete marker and the key came back on reload (test `..._ZeroWriteIntervalDeleteSurvivesReload`). |
