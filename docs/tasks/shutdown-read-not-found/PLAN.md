@@ -1,0 +1,90 @@
+# Shutdown reads answered as "swamp not found" + related error-as-empty fixes
+
+**Started:** 2026-12-03
+**Finished:** —
+**Status:** In progress (phase 0 done on branch `fix/swamp-exist-error-not-not-found`)
+**Approved by Péter (2026-12-03):** fix everything below and ship it in one server release.
+Push, tag/release and the live fleet upgrade each still need Péter's explicit yes at that step.
+
+## Problem
+
+From server **v3.12.0** (commit 872dc8f, 2026-05-07) to **v3.19.10** (latest tag), `Stop()` sets the
+Hydra shutdown flag before gRPC GracefulStop (up to 60 s) and lets read RPCs through. During that window
+`hydra.IsExistSwamp` returns `ErrorHydraIsShuttingDown`, and `gateway.checkSwampName` (plus six handlers
+with the same `err != nil || !isExist` pattern) answered `FailedPrecondition "Swamp does not exist"`,
+an empty result, or `IsExist=false`. The Go SDK reads that as not-found / empty. Clients that treat a
+missing swamp as "empty" (Trendizz does: exclusion lists, send markers, calendars) saw existing data as
+empty during every server restart or upgrade.
+
+## Phase 0: DONE (branch `fix/swamp-exist-error-not-not-found`, not pushed)
+
+- 155d533 `fix(gateway)`: errors from the existence check go through `hydraErrorStatus`
+  (shutdown → `Unavailable`, other → `Internal`); a truly missing swamp still gets `FailedPrecondition`.
+  Sites: `checkSwampName`, Set without create, batch Get, GetByKeys, ShiftByKeys, AreKeysExist, Delete.
+- 33d3250 `fix(gateway)`: `Uint32SliceDelete` no longer deletes the treasure when the slice size read fails.
+- 14af301 `test(gateway)`: ShiftByKeys covered.
+- Tests: `app/server/gateway/gateway_shutdown_status_test.go` (11 subtests fail on the old code, pass now),
+  `gateway_uint32slice_delete_test.go`. Independent review done, verdict correct.
+- SDK: no change needed. `Unavailable` maps to `ErrCodeConnectionError` on every read path in
+  sdk/go/hydraidego v3.6.0 (what Trendizz uses); the client retries UNAVAILABLE with backoff.
+
+## Phase 1: Uint32SliceDelete deadlock (HIGH, pre-existing)
+
+- [ ] 1.1 Reproduce with a test: a Uint32SliceDelete that empties a slice must delete the key and return.
+      Today it hangs forever: `gateway.go` ~1963 calls `swampObj.DeleteTreasure` while the handler still
+      holds the treasure guard taken at ~1942; `deleteHandler` (swamp.go ~2937) waits for the same guard.
+      The hang holds safeops `LockSystem` and the vigil and blocks the chronicler writer, so the swamp
+      cannot flush and graceful shutdown can hang. The test needs a timeout so a regression fails, not hangs.
+- [ ] 1.2 Fix: delete under the guard already held (e.g. a guarded delete in the swamp package such as
+      `DeleteTreasureGuarded(key, guardID)`, or reuse the internal delete path without re-acquiring).
+      Do NOT release the guard and then delete: a concurrent push could land in between and be deleted.
+- [ ] 1.3 Concurrency test: a push racing the emptying delete never loses the pushed value.
+- [ ] 1.4 Grep the gateway and swamp packages for any other "call a guard-taking swamp method while
+      holding the guard" pattern; fix or list.
+
+## Phase 2: small error-handling and doc fixes
+
+- [ ] 2.1 `hydra.IsExistSwamp` (hydra.go ~576): an `os.Stat` error on `.hyd` other than not-exist must be
+      returned as an error (today it falls through to the V1 folder check). Test with an unreadable path
+      if feasible, otherwise a filesystem seam.
+- [ ] 2.2 `Uint32SliceIsValueExist` (gateway.go ~2061): do not ignore the `Uint32SliceGetAll` error
+      (a key with other content must not read as "value not present"); return the proper error code. Test.
+- [ ] 2.3 `Count` (gateway.go ~1455): the `codes.NotFound` check is dead (`checkSwampName` never returns it).
+      Remove it or replace it with a comment stating the real contract. Do NOT change behaviour
+      (missing swamp → FailedPrecondition → SDK `ErrCodeSwampNotFound`).
+- [ ] 2.4 `app/server/server/server.go`: the `Stop()` doc comment and the interceptor allowlist comment say
+      "reads keep flowing during the drain". In practice every swamp read gets `Unavailable` once the
+      flag is set. Make the comments true.
+- [ ] 2.5 Ask Péter (4-part question format) whether reads SHOULD keep flowing during the drain
+      (serve open swamps until hydra.GracefulStop starts). Not part of this release unless he says so.
+
+## Phase 3: verification
+
+- [ ] 3.1 Tests of the touched packages: `./app/server/gateway/... ./app/core/hydra/... ./sdk/go/hydraidego/...`,
+      always core-limited: run the Trendizz wrapper `~/development/trendizz-monorepo/cmd/go-local.sh test -count=1 <pkgs>`
+      from this repo root (it shares the machine-wide lock). Check `uptime` first, wait above load 20.
+      Plus `go vet` (through the same wrapper) and `gofmt -l` on touched files.
+- [ ] 3.2 Independent review by a separate agent on the whole branch diff vs `main`; it fixes what it finds.
+- [ ] 3.3 A short `docs/bugs/` entry or release-note paragraph for users: affected versions
+      (server v3.12.0 to v3.19.10), upgrading the server is enough, SDK unchanged.
+
+## Phase 4: merge + release (Péter's yes per step)
+
+- [ ] 4.1 Ask Péter: merge the branch into `main` and push `main` to `origin`.
+- [ ] 4.2 Ask Péter: cut **server v3.19.11** (patch) with the `hydraide-release` skill (tag `server/v3.19.11`,
+      CI `cd_server.yaml`, release note in his voice). hydraidectl and SDK: no release.
+
+## Phase 5: live upgrade on hydra (Péter's yes, quiet time)
+
+- [ ] 5.1 Load the Trendizz `trendizz-hydraide-ops` skill (in ~/development/trendizz-monorepo): client
+      dependency map, backup first, upgrade order. Ask Péter for the time window (the live API workers send mail).
+- [ ] 5.2 Upgrade the fleet to v3.19.11, verify every instance and every client reconnects, watch the logs
+      for 15 minutes (Graylog / journalctl).
+- [ ] 5.3 Update the Trendizz ops skill's version note and the memory entry
+      `~/.claude/projects/-home-bearbite-development-trendizz-monorepo/memory/project_hydraide_shutdown_read_bug.md`.
+
+## Deviations
+
+| Date | Planned | Done | Why |
+|---|---|---|---|
+| | | | |
