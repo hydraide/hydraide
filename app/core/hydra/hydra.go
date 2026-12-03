@@ -560,6 +560,13 @@ func (h *hydra) SummonSwamp(ctx context.Context, islandID uint64, swampName name
 // mutexes: clean
 func (h *hydra) IsExistSwamp(islandID uint64, swampName name.Name) (bool, error) {
 
+	// Refuse while shutting down instead of answering. An answer would not let
+	// a read through: every read summons the swamp next, and SummonSwamp
+	// refuses from the same flag, so the client gets codes.Unavailable either
+	// way. Refusing here keeps the two in step and keeps the check out of the
+	// close pass. Callers must treat this error as "unknown, retry" (the
+	// gateway answers codes.Unavailable), never as "does not exist": the
+	// Go SDK reads "does not exist" as an empty swamp.
 	if atomic.LoadInt32(&h.shuttingDown) == 1 {
 		return false, errors.New(ErrorHydraIsShuttingDown)
 	}

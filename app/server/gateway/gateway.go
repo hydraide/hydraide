@@ -255,7 +255,12 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 			// check if the swamp already exists if the
 			if !swampRequest.GetCreateIfNotExist() {
 				isExist, err := hydraInterface.IsExistSwamp(swampRequest.GetIslandID(), swampName)
-				if err != nil || !isExist {
+				if err != nil {
+					// an error is not "does not exist" (e.g. shutdown in progress)
+					internalError = err
+					return
+				}
+				if !isExist {
 					swampResponses = append(swampResponses, &hydrapb.SwampResponse{
 						SwampName:       swampRequest.SwampName,
 						KeysAndStatuses: []*hydrapb.KeyStatusPair{},
@@ -388,8 +393,12 @@ func (g Gateway) Get(ctx context.Context, in *hydrapb.GetRequest) (*hydrapb.GetR
 			// check if the swamp already exists
 			// because we need to prevent the creation of a new swamp
 			isExist, err := hydraInterface.IsExistSwamp(swampRequest.GetIslandID(), swampName)
-			if err != nil || !isExist {
-				// return with grpc error message
+			if err != nil {
+				// an error is not "does not exist" (e.g. shutdown in progress)
+				internalError = err
+				return
+			}
+			if !isExist {
 				swampResponse.IsExist = false // override the default value
 				return
 			}
@@ -584,7 +593,11 @@ func (g Gateway) GetByKeys(ctx context.Context, in *hydrapb.GetByKeysRequest) (*
 
 	// Check if the swamp exists before trying to summon it
 	isExist, err := hydraInterface.IsExistSwamp(in.GetIslandID(), swampName)
-	if err != nil || !isExist {
+	if err != nil {
+		// an error is not "does not exist" (e.g. shutdown in progress)
+		return nil, hydraErrorStatus(err)
+	}
+	if !isExist {
 		// Return empty response if swamp doesn't exist (not an error, as per specification)
 		return &hydrapb.GetByKeysResponse{
 			Treasures: []*hydrapb.Treasure{},
@@ -1072,7 +1085,11 @@ func (g Gateway) ShiftByKeys(ctx context.Context, in *hydrapb.ShiftByKeysRequest
 
 	// Check if the swamp exists before trying to summon it
 	isExist, err := hydraInterface.IsExistSwamp(in.GetIslandID(), swampName)
-	if err != nil || !isExist {
+	if err != nil {
+		// an error is not "does not exist" (e.g. shutdown in progress)
+		return nil, hydraErrorStatus(err)
+	}
+	if !isExist {
 		// Return empty response if swamp doesn't exist (not an error, as per specification)
 		return &hydrapb.ShiftByKeysResponse{
 			Treasures: []*hydrapb.Treasure{},
@@ -1350,6 +1367,11 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 		// we don't need to check the existence of the swamp because we will create it if it does not exist
 		swampNameObj, err := checkSwampName(g.ZeusInterface, swampRequest.GetIslandID(), swampRequest.SwampName, true)
 		if err != nil {
+			// only a missing swamp or a bad name is a per-swamp answer; a
+			// hydra error (e.g. shutdown in progress) fails the whole call
+			if code := status.Code(err); code != codes.FailedPrecondition && code != codes.InvalidArgument {
+				return nil, err
+			}
 			responses = append(responses, &hydrapb.DeleteResponse_SwampDeleteResponse{
 				SwampName: swampRequest.SwampName,
 				ErrorCode: hydrapb.DeleteResponse_SwampDeleteResponse_SwampDoesNotExist.Enum(),
@@ -1577,7 +1599,11 @@ func (g Gateway) AreKeysExist(_ context.Context, in *hydrapb.AreKeysExistRequest
 	// check if the swamp exists before summoning
 	hydraInterface := g.ZeusInterface.GetHydra()
 	isExist, err := hydraInterface.IsExistSwamp(in.GetIslandID(), swampName)
-	if err != nil || !isExist {
+	if err != nil {
+		// an error is not "does not exist" (e.g. shutdown in progress)
+		return nil, hydraErrorStatus(err)
+	}
+	if !isExist {
 		// swamp doesn't exist — all keys are non-existent
 		results := make(map[string]bool, len(in.GetKeys()))
 		for _, key := range in.GetKeys() {
@@ -2954,7 +2980,15 @@ func checkSwampName(zeusInterface zeus.Zeus, islandID uint64, inputSwampName str
 		// check if the swamp is exist or not
 		hydraInterface := zeusInterface.GetHydra()
 		isExist, err := hydraInterface.IsExistSwamp(islandID, swampName)
-		if err != nil || !isExist {
+		if err != nil {
+			// An error is NOT "does not exist". Clients (the Go SDK) read
+			// FailedPrecondition as "swamp not found", i.e. empty, so a
+			// shutdown refusal reported that way made an existing swamp look
+			// empty. Shutdown maps to Unavailable (retry), anything else to
+			// Internal.
+			return nil, hydraErrorStatus(err)
+		}
+		if !isExist {
 			// return with grpc error message
 			return nil, status.Error(codes.FailedPrecondition, "Swamp does not exist")
 		}
