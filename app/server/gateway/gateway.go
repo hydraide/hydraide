@@ -1946,8 +1946,6 @@ func (g Gateway) Uint32SliceDelete(ctx context.Context, in *hydrapb.Uint32SliceD
 				errorsWhileDelete = append(errorsWhileDelete, err.Error())
 			}
 
-			treasureObj.Save(guardID)
-
 			// check the length of the slice in the treasure
 			// if the length is 0, we can delete the treasure
 			size, err := treasureObj.Uint32SliceSize()
@@ -1955,14 +1953,24 @@ func (g Gateway) Uint32SliceDelete(ctx context.Context, in *hydrapb.Uint32SliceD
 				// A failed size read is not an empty slice: the treasure holds
 				// other content (or none). Report it and never delete the
 				// treasure on an error.
+				treasureObj.Save(guardID)
 				errorsWhileDelete = append(errorsWhileDelete, fmt.Sprintf("key %s: %s", pair.GetKey(), err.Error()))
 				return
 			}
-			if size == 0 {
-				// delete the treasure
-				if err := swampObj.DeleteTreasure(pair.GetKey(), false); err != nil {
-					errorsWhileDelete = append(errorsWhileDelete, err.Error())
-				}
+			if size > 0 {
+				treasureObj.Save(guardID)
+				return
+			}
+
+			// The slice is empty: delete the treasure under the guard this
+			// handler already holds. DeleteTreasure would wait for the same
+			// guard forever, and releasing the guard first would let a
+			// concurrent push land in between and be deleted with the
+			// treasure. No Save before the delete: with a zero write interval
+			// Save releases the guard, and the delete would then run unguarded.
+			if err := swampObj.DeleteTreasureGuarded(treasureObj, guardID); err != nil && err.Error() != swamp.ErrorTreasureDoesNotExists {
+				// a key that is already gone is the state the caller asked for
+				errorsWhileDelete = append(errorsWhileDelete, err.Error())
 			}
 
 		}()

@@ -406,6 +406,22 @@ type Swamp interface {
 	// 1. Securely deleting specific data entries, such as user accounts or records, from the Swamp.
 	DeleteTreasure(key string, shadowDelete bool) error
 
+	// DeleteTreasureGuarded permanently deletes treasureObj from the Swamp while
+	// the caller holds its treasure guard (guardID). DeleteTreasure takes that
+	// guard itself, so calling it with the guard already held never returns.
+	// Use this when the decision to delete is made under the guard (for
+	// example "the slice became empty"): releasing the guard first would let
+	// a concurrent write land in between and be deleted with the treasure.
+	// The caller keeps the guard and releases it afterwards.
+	//
+	// Unlike DeleteTreasure it does not destroy the Swamp when it becomes
+	// empty: Destroy waits for every vigil, and a concurrent writer holding a
+	// vigil may be waiting for the guard the caller still holds.
+	//
+	// Returns ErrorTreasureDoesNotExists when the key no longer maps to
+	// treasureObj (another goroutine deleted it before the caller got the guard).
+	DeleteTreasureGuarded(treasureObj treasure.Treasure, guardID guard.ID) error
+
 	// CloneTreasures returns a clone of the main beaconKey map.
 	//
 	// Real-world use-case:
@@ -2640,6 +2656,21 @@ func (s *swamp) DeleteTreasure(key string, shadowDelete bool) error {
 		s.CeaseVigil()
 		s.Destroy()
 		return nil
+	}
+
+	return nil
+
+}
+
+// DeleteTreasureGuarded permanently deletes treasureObj while the caller holds
+// its guard. See the interface doc for why it never destroys the swamp.
+func (s *swamp) DeleteTreasureGuarded(treasureObj treasure.Treasure, guardID guard.ID) error {
+
+	// set the last interaction time to the current time
+	atomic.StoreInt64(&s.lastInteractionTime, time.Now().UnixNano())
+
+	if s.deleteGuardedTreasure(treasureObj, guardID, false) == nil {
+		return errors.New(ErrorTreasureDoesNotExists)
 	}
 
 	return nil
