@@ -296,7 +296,9 @@ type Hydra interface {
 	// MarkShuttingDown atomically flips the shutting-down flag and clears the
 	// event/info subscriber maps. This is the first stage of shutdown — it does NOT
 	// touch open swamps. After this call:
-	//   - SummonSwamp and other write-path entries return ErrorHydraIsShuttingDown.
+	//   - SummonSwamp and IsExistSwamp return ErrorHydraIsShuttingDown. Both
+	//     serve reads as well as writes, so new swamp reads are refused too;
+	//     only callers that already hold their swamp can finish.
 	//   - IsShuttingDown returns true.
 	//   - Subscribers can be detected (via IsShuttingDown) and exit their stream loops.
 	//
