@@ -40,12 +40,16 @@ data as empty while the server was stopping.
 ## Related fixes in the same release
 
 - **`Uint32SliceDelete` hang (pre-existing, older than v3.12.0):** removing the last values of a
-  uint32 slice never returned. The handler held the treasure guard and called `DeleteTreasure`,
-  which waits for the same guard. The hung call held the system lock and the swamp vigil, so the
+  uint32 slice never returned on swamps with a non-zero write interval or kept in memory. The
+  handler held the treasure guard and called `DeleteTreasure`, which waits for the same guard.
+  (With a zero write interval `Save` released the guard first, so the call returned, the delete
+  ran unguarded, and an emptied last key destroyed the swamp.) The hung call held the system lock and the swamp vigil, so the
   swamp could not flush or close and graceful shutdown could hang. The emptied key is now deleted
   under the guard the handler already holds; a concurrent push can no longer land in between and
-  be lost. Behaviour change: emptying the last key this way no longer destroys the swamp; the
-  empty swamp closes normally when idle.
+  be lost. Behaviour change: emptying the last key this way no longer destroys the swamp (on
+  zero-write-interval swamps it used to); the empty swamp stays and closes normally when idle.
+  A `Uint32SliceDelete` that waited for the guard while another call deleted the key no longer
+  re-creates the key without content.
 - **`Uint32SliceDelete` on a key without a uint32 slice:** a failed size read no longer deletes
   the treasure.
 - **`Uint32SliceIsValueExist`:** a key that holds no uint32 slice now returns
