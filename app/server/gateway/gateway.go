@@ -1392,8 +1392,14 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 		func() {
 
 			// release the vigil held since the summon; the closure keeps the
-			// release panic-safe and scoped to this loop iteration
-			defer releaseVigil()
+			// release panic-safe and scoped to this loop iteration. It is
+			// released early when the swamp became empty (see below).
+			vigilReleased := false
+			defer func() {
+				if !vigilReleased {
+					releaseVigil()
+				}
+			}()
 
 			sr := &hydrapb.DeleteResponse_SwampDeleteResponse{
 				SwampName: swampRequest.SwampName,
@@ -1401,18 +1407,35 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 			}
 
 			keyStatuses := make([]*hydrapb.KeyStatusPair, 0)
+			deletedAny := false
 
+			// Every key is deleted in this one live instance, and the swamp is
+			// destroyed only after the loop. DeleteTreasure would destroy it
+			// as soon as the count hits 0 mid-loop; if a racing write kept it
+			// alive, that destroy ends in a close, and the later keys of this
+			// request were then deleted only in the closed in-memory instance:
+			// reported deleted while still on disk.
 			for _, key := range swampRequest.GetKeys() {
 				statusPair := &hydrapb.KeyStatusPair{
 					Key: key,
 				}
-				if err := swampInterface.DeleteTreasure(key, false); err != nil {
-					statusPair.Status = hydrapb.Status_NOT_FOUND
-
-				} else {
+				if deleteKeyKeepSwamp(swampInterface, key) {
 					statusPair.Status = hydrapb.Status_DELETED
+					deletedAny = true
+				} else {
+					statusPair.Status = hydrapb.Status_NOT_FOUND
 				}
 				keyStatuses = append(keyStatuses, statusPair)
+			}
+
+			// The deletes emptied the swamp: destroy it, so no empty swamp is
+			// left behind. DestroyIfEmpty waits for every vigil, so the
+			// handler's own goes first; a write that lands meanwhile turns the
+			// destroy into a close with a flush, so it is never lost.
+			if deletedAny && swampInterface.CountTreasures() == 0 {
+				vigilReleased = true
+				releaseVigil()
+				swampInterface.DestroyIfEmpty()
 			}
 
 			sr.KeyStatuses = keyStatuses
@@ -2951,6 +2974,29 @@ func isValidTimestamp(ts *timestamppb.Timestamp) bool {
 		return false
 	}
 	return ts.GetSeconds() > 0 || ts.GetNanos() > 0
+}
+
+// deleteKeyKeepSwamp permanently deletes key from swampInterface under the
+// treasure guard and reports whether it deleted it. Unlike DeleteTreasure it
+// never destroys the swamp when the last key goes: a handler that deletes
+// several keys destroys the emptied swamp once, after its loop. A key that is
+// deleted and re-created while this call waits for the guard is retried on
+// the new treasure, so a key reported missing really is missing.
+func deleteKeyKeepSwamp(swampInterface swamp.Swamp, key string) bool {
+	for {
+		treasureObj, err := swampInterface.GetTreasure(key)
+		if err != nil {
+			return false
+		}
+		guardID := treasureObj.StartTreasureGuard(true)
+		err = swampInterface.DeleteTreasureGuarded(treasureObj, guardID)
+		treasureObj.ReleaseTreasureGuard(guardID)
+		if err == nil {
+			return true
+		}
+		// the key no longer maps to this treasure: it was deleted (and maybe
+		// re-created) while this call waited for the guard; look again
+	}
 }
 
 // hydraErrorStatus maps an error from the hydra layer to a gRPC status. A
