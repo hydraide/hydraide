@@ -88,6 +88,13 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
       Fix: every key is deleted under its guard with `DeleteTreasureGuarded` (no auto-destroy), and the emptied swamp
       is destroyed once after the loop through `DestroyIfEmpty`, as in `Uint32SliceDelete`.
       Test `TestGateway_Delete_KeyReportedDeletedIsGoneAfterRacingWrite` (deterministic, fails on the old handler).
+- [ ] 1b.7 Vigil lost wakeup: `CeaseVigil` broadcasts without `v.mu`, so a `WaitForActiveVigilsClosed` between its
+      count check and `Wait` can hang forever (Destroy/DestroyIfEmpty/Close depend on it). Fix with a test.
+- [ ] 1b.8 `Close`/idle eviction vs a stale explicit `Destroy` can still double-teardown (second closed event,
+      files deleted under the next instance). Extend the `closedNotEmpty` protection to every close path. Test.
+- [ ] 1b.9 No garbage: when `DestroyIfEmpty` loses the teardown to idle eviction or GracefulStop `Close`, an emptied
+      swamp is closed, not destroyed, and its file stays. An emptied swamp must never stay on disk. Test.
+- [x] 1b.4a Independent review round 1 of phase 1b (fixed capMu deadlock and stale Destroy, 467b7f3).
 - [ ] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
 
 ## Phase 3: verification
