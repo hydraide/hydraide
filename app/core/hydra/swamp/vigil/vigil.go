@@ -48,6 +48,11 @@ type vigil struct {
 	mu     sync.RWMutex
 	cond   *sync.Cond
 	vigils int64
+
+	// beforeWait is a test hook, nil outside tests. It runs in
+	// WaitForActiveVigilsClosed after the count check and before cond.Wait,
+	// with v.mu held, so a test can put a CeaseVigil into exactly that window.
+	beforeWait func()
 }
 
 func New() Vigil {
@@ -61,8 +66,19 @@ func (v *vigil) BeginVigil() {
 }
 
 func (v *vigil) CeaseVigil() {
-	atomic.AddInt64(&v.vigils, -1)
+	// Waiters only care about the count reaching zero, so the other releases
+	// stay lock-free.
+	if atomic.AddInt64(&v.vigils, -1) > 0 {
+		return
+	}
+	// Broadcast under v.mu. WaitForActiveVigilsClosed checks the count and
+	// enters cond.Wait under v.mu; a broadcast sent between the two without
+	// the lock wakes nobody, and the waiter then sleeps forever on a count
+	// that is already zero. v.mu is a leaf lock (held only for that check and
+	// here), so taking it cannot deadlock with whatever the caller holds.
+	v.mu.Lock()
 	v.cond.Broadcast()
+	v.mu.Unlock()
 }
 
 func (v *vigil) HasActiveVigils() bool {
@@ -73,6 +89,9 @@ func (v *vigil) WaitForActiveVigilsClosed() {
 	v.cond.L.Lock()
 	defer v.cond.L.Unlock()
 	for v.HasActiveVigils() {
+		if v.beforeWait != nil {
+			v.beforeWait()
+		}
 		v.cond.Wait()
 	}
 }

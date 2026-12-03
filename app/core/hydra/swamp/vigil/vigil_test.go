@@ -3,6 +3,7 @@ package vigil
 import (
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNew(t *testing.T) {
@@ -61,4 +62,45 @@ func BenchmarkNew(b *testing.B) {
 		vigilObj.CeaseVigil()
 	}
 
+}
+
+// TestCeaseBetweenCheckAndWaitWakesTheWaiter puts the last CeaseVigil exactly
+// between WaitForActiveVigilsClosed's count check and its cond.Wait. A
+// broadcast sent there without v.mu reaches nobody (the waiter is not waiting
+// yet), and the waiter then sleeps forever on a count that is already 0.
+func TestCeaseBetweenCheckAndWaitWakesTheWaiter(t *testing.T) {
+
+	v := New().(*vigil)
+	v.BeginVigil()
+
+	ceased := make(chan struct{})
+	hookRan := false
+	v.beforeWait = func() {
+		if hookRan {
+			return
+		}
+		hookRan = true
+		go func() {
+			v.CeaseVigil()
+			close(ceased)
+		}()
+		// Give the cease time to finish if it does not need v.mu. If it does,
+		// it blocks until cond.Wait releases v.mu and then wakes the waiter.
+		select {
+		case <-ceased:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		v.WaitForActiveVigilsClosed()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForActiveVigilsClosed missed the wakeup of a CeaseVigil between its check and its Wait")
+	}
 }
