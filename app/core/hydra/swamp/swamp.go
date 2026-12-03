@@ -2574,9 +2574,17 @@ func (s *swamp) DestroyIfEmpty() {
 		return
 	}
 
-	// The caller emptied the swamp with a delete, so finishClose waits for
-	// the vigils, re-checks the count under s.mu and destroys the swamp if it
-	// is still empty; a write that landed meanwhile makes it flush instead.
+	// Drain the vigils here, whether or not a delete emptied this instance.
+	// A shift on a swamp that was already empty (no delete, so finishClose
+	// would not wait) ends here too, and a writer that took its vigil before
+	// the closing flip must finish its save before the flush, or the save
+	// lands in a closed instance and is lost. Same lock-order reason as in
+	// Destroy: before s.mu.
+	s.Vigil.WaitForActiveVigilsClosed()
+
+	// finishClose re-checks the count under s.mu and destroys the swamp if a
+	// delete emptied it and it is still empty; a write that landed meanwhile
+	// makes it flush instead.
 	s.finishClose()
 
 }

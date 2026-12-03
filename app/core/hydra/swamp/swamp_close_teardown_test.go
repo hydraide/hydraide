@@ -203,3 +203,49 @@ func TestDestroy_StaleInstanceClosedByCloseIsNotTornDownAgain(t *testing.T) {
 		})
 	}
 }
+
+// TestDestroyIfEmpty_NeverEmptiedSwampKeepsWriteThatLandsDuringClose covers
+// the auto-destroy of a swamp that no delete emptied: a shift on a swamp that
+// was already empty (an idle queue polled with ShiftExpired) still ends in
+// DestroyIfEmpty. A writer that took its vigil before that teardown started
+// must not lose its save: DestroyIfEmpty waits for it and then flushes.
+func TestDestroyIfEmpty_NeverEmptiedSwampKeepsWriteThatLandsDuringClose(t *testing.T) {
+	dataRoot := filepath.Join(t.TempDir(), "data")
+	var closed atomic.Int32
+	sw, _ := openCloseTestSwamp(t, dataRoot, "never-emptied-racing-write", time.Hour, &closed)
+
+	// the writer holds its vigil before the auto-destroy starts
+	sw.BeginVigil()
+
+	shiftDone := make(chan struct{})
+	var shiftErr error
+	go func() {
+		defer close(shiftDone)
+		// the auto-destroy caller: its vigil is released inside the shift
+		sw.BeginVigil()
+		_, shiftErr = sw.CloneAndDeleteExpiredTreasures(1)
+	}()
+	waitForClosing(t, sw)
+
+	// give a teardown that does not wait for the writer time to finish
+	select {
+	case <-shiftDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	seedMsgpack(t, sw, "new", map[string]any{"v": int8(1)})
+	sw.CeaseVigil()
+
+	select {
+	case <-shiftDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("DestroyIfEmpty did not return after the writer released its vigil")
+	}
+	require.NoError(t, shiftErr)
+	require.Equal(t, int32(1), closed.Load())
+
+	var closed2 atomic.Int32
+	reloaded, _ := openCloseTestSwamp(t, dataRoot, "never-emptied-racing-write", time.Hour, &closed2)
+	defer reloaded.Close()
+	require.Equal(t, 1, reloaded.CountTreasures(), "the acknowledged write was lost")
+}
