@@ -3,6 +3,8 @@ package hydra
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"strings"
@@ -581,11 +583,19 @@ func (h *hydra) IsExistSwamp(islandID uint64, swampName name.Name) (bool, error)
 	// Check for V2 engine first (.hyd file), then V1 engine (folder)
 	// V2 uses a single .hyd file, V1 uses a folder with chunk files
 	hydFilePath := swampDataFolderPath + ".hyd"
-	if _, err := os.Stat(hydFilePath); err == nil {
+	_, err := os.Stat(hydFilePath)
+	if err == nil {
 		return true, nil
 	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		// Permission denied, I/O error and the like: the answer is unknown,
+		// not "does not exist". The V1 check below cannot tell either
+		// (IsFolderExists reports true on such errors), and "does not exist"
+		// would make the Go SDK read the swamp as empty.
+		return false, fmt.Errorf("failed to stat swamp file %s: %w", hydFilePath, err)
+	}
 
-	// Fall back to V1 folder check
+	// Not found as a V2 file: fall back to V1 folder check
 	v1Exists := h.filesystemInterface.IsFolderExists(swampDataFolderPath)
 	return v1Exists, nil
 
