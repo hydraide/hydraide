@@ -46,10 +46,20 @@ data as empty while the server was stopping.
   ran unguarded, and an emptied last key destroyed the swamp.) The hung call held the system lock and the swamp vigil, so the
   swamp could not flush or close and graceful shutdown could hang. The emptied key is now deleted
   under the guard the handler already holds; a concurrent push can no longer land in between and
-  be lost. Behaviour change: emptying the last key this way no longer destroys the swamp (on
-  zero-write-interval swamps it used to); the empty swamp stays and closes normally when idle.
+  be lost. When this empties the swamp, the swamp is destroyed afterwards (for every write
+  interval), with the safe destroy described below, so no empty swamp is left behind.
   A `Uint32SliceDelete` that waited for the guard while another call deleted the key no longer
   re-creates the key without content.
+- **Lost write when a delete or shift empties a swamp (pre-existing, at least since `v2.1.1`, the
+  oldest tag in this repository, to `v3.19.10`):** when a delete or shift removed the last key,
+  the swamp destroyed itself: it stopped new callers, waited for the running ones, then deleted
+  its files without checking the count again. A write that started just before the stop (for
+  example a `Set` or a slice push) could land during that wait, get a success answer, and be
+  deleted with the files. Affected: `Delete` and the expired shift (since at least `v2.1.1`),
+  `ShiftByKeys` (since `v3.2.2`), the matching shift with an optional cap (since `v3.17.0`). The
+  swamp now checks the count again once the running calls are done: still empty, it is destroyed
+  as before; otherwise it closes normally with a flush, and the next call loads it from disk with
+  the new value. An explicit `Destroy` call still deletes the swamp unconditionally.
 - **`Uint32SliceDelete` on a key without a uint32 slice:** a failed size read no longer deletes
   the treasure.
 - **`Uint32SliceIsValueExist`:** a key that holds no uint32 slice now returns

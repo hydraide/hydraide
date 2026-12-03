@@ -66,11 +66,11 @@ for the active vigils, then deletes the files without re-checking the count: a w
 before closing=1 saves into it, gets success, and its value is deleted with the files.
 Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; Péter wants no garbage left.
 
-- [ ] 1b.1 Test that reproduces the race on the current code (write lands during Destroy's vigil drain,
+- [x] 1b.1 Test that reproduces the race on the current code (write lands during Destroy's vigil drain,
       value lost after reload). Must fail now, pass after the fix; no flakiness.
-- [ ] 1b.2 `DestroyIfEmpty`: like `Destroy`, but after the vigil drain and under `s.mu` re-check the count;
+- [x] 1b.2 `DestroyIfEmpty`: like `Destroy`, but after the vigil drain and under `s.mu` re-check the count;
       0 → destroy, otherwise a normal close with flush (no data loss). Use it in every auto-destroy path.
-- [ ] 1b.3 `Uint32SliceDelete`: after the loop, with no guard held, destroy the swamp through
+- [x] 1b.3 `Uint32SliceDelete`: after the loop, with no guard held, destroy the swamp through
       `DestroyIfEmpty` when it became empty (zero write interval and non-zero alike). Test: emptied swamp is
       gone (`IsExistSwamp` false, no `.hyd` left) and a racing push is never lost.
 - [ ] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
@@ -107,3 +107,5 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; P�
 | 2026-12-03 | 1.2: delete the emptied treasure under the held guard | `Swamp.DeleteTreasureGuarded`; it does NOT destroy the swamp when the last key goes, unlike `DeleteTreasure` | `Destroy` waits for every vigil while the handler still holds the guard a concurrent push (with a vigil) may wait for: a new deadlock. Destroying after the guard release would delete a racing push's value with the files. An emptied swamp now stays (empty) until idle close. Emptying has hung since this code existed on swamps with a non-zero write interval or in memory; with a zero write interval it worked and destroyed the emptied swamp, which no longer happens (review 3.2: open question for Péter). |
 | 2026-12-03 | 2.5: ask about serving reads during the drain | Péter: keep refusing (`Unavailable`, SDK retries); comments already say so | Retrying gives correct results; serving would only save latency at shutdown risk. |
 | 2026-12-03 | 1.2: keep `Save` then delete | Delete before any `Save` when the slice is empty | With a zero write interval `SaveFunction` releases the guard, so the delete ran unguarded, skipped the delete marker and the key came back on reload (test `..._ZeroWriteIntervalDeleteSurvivesReload`). |
+| 2026-12-03 | 1b.2: `DestroyIfEmpty` like `Destroy`, re-check under `s.mu` | It takes the teardown like `Close` (`markClosing`), sets `destroyed` only when it really destroys, and a caller that finds the teardown already owned waits for it to finish instead of returning | The auto-destroy callers release their vigil inside the swamp and their gateway handler releases it once more afterwards. Returning at once (as `Destroy` does for a second caller) let that extra release drop another writer's vigil while the owner was still draining. An explicit `Destroy` that arrives during a close still runs alongside it, as it did with `Close` before. |
+| 2026-12-03 | 1b.1: test must fail on the old code | The swamp-level guard test "an emptied swamp is destroyed" was dropped; the gateway test `EmptiedSwampIsDestroyed` covers that outcome and fails on the phase 1 code | A destroy-outcome test at swamp level passes on the old code by design (the old code always destroyed). |
