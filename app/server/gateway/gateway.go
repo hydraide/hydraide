@@ -1237,15 +1237,19 @@ func (g Gateway) Destroy(ctx context.Context, in *hydrapb.DestroyRequest) (*hydr
 	// get the hydra interface
 	hydraInterface := g.ZeusInterface.GetHydra()
 
-	// summon the swamp
-	swampInterface, err := hydraInterface.SummonSwamp(ctx, in.GetIslandID(), swampName)
-	if err != nil {
-		// return with grpc error message
-		return nil, hydraErrorStatus(err)
+	// summon and destroy the swamp; Destroy reports false when the summoned
+	// instance was closed with a flush instead (an emptied swamp got a write
+	// while it destroyed itself), so destroy the freshly loaded one
+	for {
+		swampInterface, err := hydraInterface.SummonSwamp(ctx, in.GetIslandID(), swampName)
+		if err != nil {
+			// return with grpc error message
+			return nil, hydraErrorStatus(err)
+		}
+		if swampInterface.Destroy() {
+			break
+		}
 	}
-
-	// destroy the swamp
-	swampInterface.Destroy()
 
 	return &hydrapb.DestroyResponse{}, nil
 
@@ -1275,13 +1279,24 @@ func (g Gateway) DestroyBulk(stream hydrapb.HydraideService_DestroyBulkServer) e
 			defer wg.Done()
 			for target := range workCh {
 				swampName := name.Load(target.GetSwampName())
-				swampInterface, err := hydraInterface.SummonSwamp(stream.Context(), target.GetIslandID(), swampName)
-				if err != nil {
+				// Destroy reports false when the summoned instance was closed
+				// with a flush instead: destroy the freshly loaded one
+				var summonErr error
+				for {
+					swampInterface, err := hydraInterface.SummonSwamp(stream.Context(), target.GetIslandID(), swampName)
+					if err != nil {
+						summonErr = err
+						break
+					}
+					if swampInterface.Destroy() {
+						break
+					}
+				}
+				if summonErr != nil {
 					failed.Add(1)
-					lastError.Store(fmt.Sprintf("%s: %v", target.GetSwampName(), err))
+					lastError.Store(fmt.Sprintf("%s: %v", target.GetSwampName(), summonErr))
 					continue
 				}
-				swampInterface.Destroy()
 				destroyed.Add(1)
 			}
 		}()

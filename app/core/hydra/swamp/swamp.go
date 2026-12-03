@@ -569,7 +569,14 @@ type Swamp interface {
 	// events are sent, and goroutines are terminated.
 	//
 	//     mySwamp.Destroy()
-	Destroy()
+	//
+	// Returns false when nothing was destroyed: DestroyIfEmpty had already
+	// decided to close this instance with a flush instead (a write landed
+	// while it waited for the vigils), so the data stays on disk. Destroy
+	// then waits for that close to finish. The caller must summon the swamp
+	// again and destroy the fresh instance; destroying the files from this
+	// stale instance would delete them under the next one.
+	Destroy() bool
 
 	// DestroyIfEmpty is the destroy used when a delete or shift empties the
 	// swamp. Like Destroy it flips the swamp into closing and waits for the
@@ -1015,6 +1022,7 @@ type swamp struct {
 	closeMutex      sync.Mutex // mutex for the close function
 	beaconBuildMu   sync.Mutex // serializes lazy read-beacon builds (buildBeacon)
 	destroyed       bool       // guarded by closeMutex; true once Destroy() has begun teardown
+	closedNotEmpty  bool       // guarded by closeMutex; true once DestroyIfEmpty chose a close because the swamp was no longer empty
 	createMu        sync.Mutex // serializes CreateTreasure to prevent dual-creation races
 
 	// capMu serialises Cap-bearing state-mutating operations
@@ -2401,7 +2409,7 @@ func (s *swamp) sendClosedEvent() {
 // DO NOT ADD TRANSACTION IF YOU CALL THIS FUNCTION, because the swamp can not be closed until the last transaction is released
 // !!!!!!!! IMPORTANT: YOU NEED TO RELEASE THE TRANSACTION BEFORE CALLING THIS FUNCTION, BECAUSE THIS FUNCTION
 // WAITS FOR ALL TRANSACTIONS TO BE RELEASED
-func (s *swamp) Destroy() {
+func (s *swamp) Destroy() bool {
 
 	swampName := s.name.Get()
 	slog.Info("Destroy: starting", "swamp", swampName)
@@ -2426,7 +2434,18 @@ func (s *swamp) Destroy() {
 	if s.destroyed {
 		s.closeMutex.Unlock()
 		slog.Debug("Destroy: already destroyed by a concurrent caller", "swamp", swampName)
-		return
+		return true
+	}
+	if s.closedNotEmpty {
+		// DestroyIfEmpty already chose to close this instance with a flush.
+		// A teardown here would run next to that close (a second closed
+		// event could drop the next instance from hydra's map) and delete
+		// the files under the next instance. Wait for the close instead and
+		// tell the caller nothing was destroyed.
+		s.closeMutex.Unlock()
+		<-s.goRoutineContext.Done()
+		slog.Debug("Destroy: the swamp was closed instead, destroy again on a fresh instance", "swamp", swampName)
+		return false
 	}
 	s.destroyed = true
 	s.closeMutex.Unlock()
@@ -2459,6 +2478,8 @@ func (s *swamp) Destroy() {
 	slog.Debug("Destroy: acquired mutex", "swamp", swampName)
 
 	s.destroyLocked()
+
+	return true
 
 }
 
@@ -2501,6 +2522,10 @@ func (s *swamp) DestroyIfEmpty() {
 	alreadyDestroyed := s.destroyed
 	if isEmpty {
 		s.destroyed = true
+	} else if !alreadyDestroyed {
+		// From here on an explicit Destroy waits for the close below
+		// instead of tearing the swamp down next to it.
+		s.closedNotEmpty = true
 	}
 	s.closeMutex.Unlock()
 
@@ -2822,10 +2847,22 @@ func (s *swamp) CloneAndDeleteMatchingTreasures(beaconType BeaconType, order Bea
 	// cap-filter (e.g. a sibling claim-in-place flow on the same swamp),
 	// concurrent callers must still serialise to avoid double-counting
 	// budgets.
+	//
+	// capMu is released before the auto-destroy below, not deferred past it:
+	// DestroyIfEmpty waits for every vigil, and a concurrent Cap-bearing
+	// caller holds its vigil while it waits for capMu.
+	capLocked := false
 	if capPredicate != nil {
 		s.capMu.Lock()
-		defer s.capMu.Unlock()
+		capLocked = true
 	}
+	unlockCap := func() {
+		if capLocked {
+			capLocked = false
+			s.capMu.Unlock()
+		}
+	}
+	defer unlockCap()
 
 	atomic.StoreInt64(&s.lastInteractionTime, time.Now().UnixNano())
 
@@ -2864,6 +2901,7 @@ func (s *swamp) CloneAndDeleteMatchingTreasures(beaconType BeaconType, order Bea
 
 	// Auto-destroy on empty, mirroring CloneAndDeleteExpiredTreasures.
 	if s.beaconKey.Count() == 0 {
+		unlockCap()
 		s.CeaseVigil()
 		s.DestroyIfEmpty()
 	}
