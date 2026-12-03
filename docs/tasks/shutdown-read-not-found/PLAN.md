@@ -107,7 +107,18 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
       `TestIdleClose_EmptiedSwampLeavesNoFile`, `TestClose_EmptiedSwampKeepsWriteThatLandsDuringClose`,
       `hydra.TestIdleClose_EmptiedSwampIsGone`.
 - [x] 1b.4a Independent review round 1 of phase 1b (fixed capMu deadlock and stale Destroy, 467b7f3).
-- [ ] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
+- [x] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
+
+## Open for a later release (found in review, pre-existing, not data loss caused by this branch)
+
+- `chroniclerV2.Load` only logs a failure and returns an empty swamp; a later write + delete then destroys the
+  unreadable file (same on `main` via DeleteTreasure auto-destroy). Needs Load to report errors.
+- Empty `.hyd` files left by older versions are not cleaned up (needs a "loaded cleanly with 0 entries" signal).
+- `Close` of a swamp that no delete emptied does not wait for vigils; a writer holding a vigil across that
+  flush can lose its write (GracefulStop relies on gRPC draining first).
+- Vigil count can go negative (auto-destroy paths release twice); `SaveFunction` releases the caller's guard
+  on zero write interval swamps.
+- SDK: `Uint32SliceIsValueExist` maps a missing key (InvalidArgument) to `ErrCodeUnknown`.
 
 ## Phase 3: verification
 
