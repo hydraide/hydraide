@@ -1915,9 +1915,17 @@ func (g Gateway) Uint32SliceDelete(ctx context.Context, in *hydrapb.Uint32SliceD
 	if err != nil {
 		return nil, err
 	}
-	defer releaseVigil()
+	// The vigil is released early when the swamp became empty (see below);
+	// the deferred release must then not drop it a second time.
+	vigilReleased := false
+	defer func() {
+		if !vigilReleased {
+			releaseVigil()
+		}
+	}()
 
 	var errorsWhileDelete []string
+	deletedAny := false
 
 	for _, pair := range in.KeySlicePairs {
 
@@ -1969,13 +1977,30 @@ func (g Gateway) Uint32SliceDelete(ctx context.Context, in *hydrapb.Uint32SliceD
 			// concurrent push land in between and be deleted with the
 			// treasure. No Save before the delete: with a zero write interval
 			// Save releases the guard, and the delete would then run unguarded.
-			if err := swampObj.DeleteTreasureGuarded(treasureObj, guardID); err != nil && err.Error() != swamp.ErrorTreasureDoesNotExists {
-				// a key that is already gone is the state the caller asked for
-				errorsWhileDelete = append(errorsWhileDelete, err.Error())
+			if err := swampObj.DeleteTreasureGuarded(treasureObj, guardID); err != nil {
+				if err.Error() != swamp.ErrorTreasureDoesNotExists {
+					// a key that is already gone is the state the caller asked for
+					errorsWhileDelete = append(errorsWhileDelete, err.Error())
+				}
+			} else {
+				deletedAny = true
 			}
 
 		}()
 
+	}
+
+	// A delete above emptied the swamp: destroy it, so no empty swamp is left
+	// behind. Only now, with no treasure guard held: DestroyIfEmpty waits for
+	// every vigil, and a concurrent push holding a vigil may be waiting for a
+	// guard. The handler's own vigil goes first, for the same reason. If a
+	// concurrent push lands while DestroyIfEmpty waits for the vigils, the
+	// swamp is no longer empty and is closed with a flush instead, so that
+	// push is never lost.
+	if deletedAny && swampObj.CountTreasures() == 0 {
+		vigilReleased = true
+		releaseVigil()
+		swampObj.DestroyIfEmpty()
 	}
 
 	if len(errorsWhileDelete) > 0 {

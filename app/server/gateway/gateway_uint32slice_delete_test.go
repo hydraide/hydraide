@@ -3,6 +3,10 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -104,7 +108,109 @@ func TestGateway_Uint32SliceDelete_EmptiedSliceDeletesKey(t *testing.T) {
 	})
 	require.NoError(t, delErr)
 
-	require.False(t, getUint32Treasure(t, rig, "k").GetIsExist(), "the emptied key must be deleted")
+	// the key was the only one: the emptied swamp is destroyed with it
+	exists, err := rig.gw.ZeusInterface.GetHydra().IsExistSwamp(rig.islandID, name.Load(rig.swampName))
+	require.NoError(t, err)
+	require.False(t, exists, "the emptied key must be deleted, and its emptied swamp with it")
+}
+
+// newUint32DeleteRig builds a gateway rig on its own temp root with the given
+// write interval (V2 engine), so a test can run for both the immediate-write
+// and the buffered-write paths.
+func newUint32DeleteRig(t *testing.T, sanctuary string, writeIntervalSec int64) *streamVigilRig {
+	t.Helper()
+	t.Setenv("HYDRAIDE_ROOT_PATH", t.TempDir())
+	settingsInterface := settings.New(3, 2000)
+	require.NoError(t, settingsInterface.SetEngine(settings.EngineV2))
+	settingsInterface.RegisterPattern(
+		name.New().Sanctuary(sanctuary).Realm("*").Swamp("*"),
+		false, 1,
+		&settings.FileSystemSettings{WriteIntervalSec: writeIntervalSec, MaxFileSizeByte: 8192},
+	)
+	zeusInterface := zeus.New(settingsInterface, filesystem.New())
+	zeusInterface.StartHydra()
+	return &streamVigilRig{
+		gw: Gateway{
+			SettingsInterface:     settingsInterface,
+			ZeusInterface:         zeusInterface,
+			DefaultCloseAfterIdle: 1,
+			DefaultWriteInterval:  writeIntervalSec,
+			DefaultFileSize:       8192,
+		},
+		swampName: name.New().Sanctuary(sanctuary).Realm("realm").Swamp("sw-1").Get(),
+		islandID:  1,
+	}
+}
+
+// writeIntervalCases are the two write paths the emptying delete must handle.
+var writeIntervalCases = []struct {
+	label            string
+	writeIntervalSec int64
+}{
+	{"zero-write-interval", 0},
+	{"buffered-write-interval", 1},
+}
+
+// hydFilesUnder lists every .hyd swamp file below root.
+func hydFilesUnder(t *testing.T, root string) []string {
+	t.Helper()
+	var found []string
+	require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(path, ".hyd") {
+			found = append(found, path)
+		}
+		return nil
+	}))
+	return found
+}
+
+// TestGateway_Uint32SliceDelete_EmptiedSwampIsDestroyed covers the cleanup
+// after Uint32SliceDelete removes the last key of a swamp: the swamp must be
+// destroyed, in memory and on disk, for both write intervals. The handler
+// used to delete the key without ever destroying the swamp, so an empty
+// swamp (and its file) stayed behind.
+func TestGateway_Uint32SliceDelete_EmptiedSwampIsDestroyed(t *testing.T) {
+	for _, tc := range writeIntervalCases {
+		t.Run(tc.label, func(t *testing.T) {
+			rig := newUint32DeleteRig(t, "u32-delete-destroy", tc.writeIntervalSec)
+			ctx := context.Background()
+			hydraInterface := rig.gw.ZeusInterface.GetHydra()
+			swampName := name.Load(rig.swampName)
+
+			_, err := rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{
+				IslandID:      rig.islandID,
+				SwampName:     rig.swampName,
+				KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "k", Values: []uint32{1, 2}}},
+			})
+			require.NoError(t, err)
+
+			// close the swamp so its file is on disk before the delete
+			swampObj, err := hydraInterface.SummonSwamp(ctx, rig.islandID, swampName)
+			require.NoError(t, err)
+			swampObj.Close()
+			require.NoError(t, swampObj.WaitForGracefulClose(ctx))
+			root := os.Getenv("HYDRAIDE_ROOT_PATH")
+			require.NotEmpty(t, hydFilesUnder(t, root), "precondition: the swamp file must exist")
+
+			var delErr error
+			runWithin(t, 5*time.Second, "Uint32SliceDelete emptying the swamp", func() {
+				_, delErr = rig.gw.Uint32SliceDelete(ctx, &hydrapb.Uint32SliceDeleteRequest{
+					IslandID:      rig.islandID,
+					SwampName:     rig.swampName,
+					KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "k", Values: []uint32{1, 2}}},
+				})
+			})
+			require.NoError(t, delErr)
+
+			exists, err := hydraInterface.IsExistSwamp(rig.islandID, swampName)
+			require.NoError(t, err)
+			require.False(t, exists, "the emptied swamp must be destroyed")
+			require.Empty(t, hydFilesUnder(t, root), "the emptied swamp's file must be removed")
+		})
+	}
 }
 
 // TestGateway_Uint32SliceDelete_RacingPushKeepsValue races a push against the
@@ -112,52 +218,76 @@ func TestGateway_Uint32SliceDelete_EmptiedSliceDeletesKey(t *testing.T) {
 // survive: push first -> the delete leaves [2]; delete first -> the push
 // re-creates the key with [2]. The delete runs under the guard it already
 // holds, so no push can land between "slice is empty" and the delete.
+//
+// Every iteration uses a fresh swamp whose only key is the raced one, so a
+// delete that wins empties the swamp and destroys it through DestroyIfEmpty
+// while the push may still hold its vigil. A push that lands during that
+// teardown must turn it into a normal close, never be deleted with the files:
+// the value is read back from disk, by a fresh summon.
+//
+// Buffered write interval only, as before: the same race on a zero write
+// interval swamp loses an update on reload even without any destroy (a
+// separate, pre-existing problem of the immediate-write path).
 func TestGateway_Uint32SliceDelete_RacingPushKeepsValue(t *testing.T) {
-	rig := newStreamVigilRig(t, "u32-delete-race", "realm", "sw-1")
-	ctx := context.Background()
+	for _, tc := range writeIntervalCases[1:] {
+		t.Run(tc.label, func(t *testing.T) {
+			base := newUint32DeleteRig(t, "u32-delete-race", tc.writeIntervalSec)
+			ctx := context.Background()
 
-	for i := 0; i < 2000; i++ {
-		key := fmt.Sprintf("k-%d", i)
+			for i := 0; i < 1000; i++ {
+				rig := *base
+				rig.swampName = name.New().Sanctuary("u32-delete-race").Realm("realm").Swamp(fmt.Sprintf("sw-%d", i)).Get()
+				const key = "k"
 
-		_, err := rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{
-			IslandID:      rig.islandID,
-			SwampName:     rig.swampName,
-			KeySlicePairs: []*hydrapb.KeySlicePair{{Key: key, Values: []uint32{1}}},
-		})
-		require.NoError(t, err)
-
-		var delErr, pushErr error
-		runWithin(t, 5*time.Second, "racing Uint32SliceDelete and Uint32SlicePush", func() {
-			start := make(chan struct{})
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				<-start
-				_, delErr = rig.gw.Uint32SliceDelete(ctx, &hydrapb.Uint32SliceDeleteRequest{
+				_, err := rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{
 					IslandID:      rig.islandID,
 					SwampName:     rig.swampName,
 					KeySlicePairs: []*hydrapb.KeySlicePair{{Key: key, Values: []uint32{1}}},
 				})
-			}()
-			go func() {
-				defer wg.Done()
-				<-start
-				_, pushErr = rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{
-					IslandID:      rig.islandID,
-					SwampName:     rig.swampName,
-					KeySlicePairs: []*hydrapb.KeySlicePair{{Key: key, Values: []uint32{2}}},
-				})
-			}()
-			close(start)
-			wg.Wait()
-		})
-		require.NoError(t, delErr, "iteration %d", i)
-		require.NoError(t, pushErr, "iteration %d", i)
+				require.NoError(t, err)
 
-		tr := getUint32Treasure(t, rig, key)
-		require.True(t, tr.GetIsExist(), "iteration %d: the pushed value was lost with the key", i)
-		require.Equal(t, []uint32{2}, tr.GetUint32Slice(), "iteration %d", i)
+				var delErr, pushErr error
+				runWithin(t, 5*time.Second, "racing Uint32SliceDelete and Uint32SlicePush", func() {
+					start := make(chan struct{})
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						<-start
+						_, delErr = rig.gw.Uint32SliceDelete(ctx, &hydrapb.Uint32SliceDeleteRequest{
+							IslandID:      rig.islandID,
+							SwampName:     rig.swampName,
+							KeySlicePairs: []*hydrapb.KeySlicePair{{Key: key, Values: []uint32{1}}},
+						})
+					}()
+					go func() {
+						defer wg.Done()
+						<-start
+						_, pushErr = rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{
+							IslandID:      rig.islandID,
+							SwampName:     rig.swampName,
+							KeySlicePairs: []*hydrapb.KeySlicePair{{Key: key, Values: []uint32{2}}},
+						})
+					}()
+					close(start)
+					wg.Wait()
+				})
+				require.NoError(t, delErr, "iteration %d", i)
+				require.NoError(t, pushErr, "iteration %d", i)
+
+				// read the value back from disk, not from the instance that
+				// took the push
+				hydraInterface := rig.gw.ZeusInterface.GetHydra()
+				swampObj, err := hydraInterface.SummonSwamp(ctx, rig.islandID, name.Load(rig.swampName))
+				require.NoError(t, err)
+				swampObj.Close()
+				require.NoError(t, swampObj.WaitForGracefulClose(ctx))
+
+				tr := getUint32Treasure(t, &rig, key)
+				require.True(t, tr.GetIsExist(), "iteration %d: the pushed value was lost with the key", i)
+				require.Equal(t, []uint32{2}, tr.GetUint32Slice(), "iteration %d", i)
+			}
+		})
 	}
 }
 

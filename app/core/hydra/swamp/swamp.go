@@ -415,8 +415,11 @@ type Swamp interface {
 	// The caller keeps the guard and releases it afterwards.
 	//
 	// Unlike DeleteTreasure it does not destroy the Swamp when it becomes
-	// empty: Destroy waits for every vigil, and a concurrent writer holding a
-	// vigil may be waiting for the guard the caller still holds.
+	// empty: a destroy waits for every vigil, and a concurrent writer holding
+	// a vigil may be waiting for the guard the caller still holds. A caller
+	// that empties the Swamp this way destroys it afterwards itself, once it
+	// holds no guard and has released its own vigil, through DestroyIfEmpty
+	// (gateway Uint32SliceDelete does this).
 	//
 	// Returns ErrorTreasureDoesNotExists when the key no longer maps to
 	// treasureObj (another goroutine deleted it before the caller got the guard).
@@ -567,6 +570,20 @@ type Swamp interface {
 	//
 	//     mySwamp.Destroy()
 	Destroy()
+
+	// DestroyIfEmpty is the destroy used when a delete or shift empties the
+	// swamp. Like Destroy it flips the swamp into closing and waits for the
+	// active vigils, but it destroys only if the swamp is still empty after
+	// that wait. A writer that took its vigil before the flip may save into
+	// the swamp during the wait and is told the save succeeded; destroying
+	// then would delete that value with the files. When the swamp is no
+	// longer empty, DestroyIfEmpty closes it like Close (flush, no file
+	// deletion) instead, and the next summon loads it from disk.
+	//
+	// The caller must not hold a vigil (same rule as Destroy). If another
+	// teardown (Close, Destroy or DestroyIfEmpty) already owns the swamp, it
+	// waits for that teardown to finish and returns.
+	DestroyIfEmpty()
 
 	// All functions below can only be accessed by Hydra, not by Head --------------------------------------------------
 
@@ -2441,6 +2458,84 @@ func (s *swamp) Destroy() {
 
 	slog.Debug("Destroy: acquired mutex", "swamp", swampName)
 
+	s.destroyLocked()
+
+}
+
+// DestroyIfEmpty destroys the swamp only if it is still empty once every
+// active vigil is gone; otherwise it closes it with a flush. See the interface
+// doc for why the auto-destroy-on-empty paths need this instead of Destroy.
+func (s *swamp) DestroyIfEmpty() {
+
+	swampName := s.name.Get()
+
+	// Take the teardown the same way Close does: closing 0 -> 1 under
+	// closeMutex. From here on no summoner gets this instance and no new
+	// write vigil can stick (summonSwampForWrite re-checks IsClosing after
+	// its BeginVigil), so the vigils below can only drain.
+	if !s.markClosing() {
+		// Close, Destroy or another DestroyIfEmpty owns the teardown. Wait
+		// for it instead of returning at once: the auto-destroy callers drop
+		// their vigil before calling here and their handler releases it once
+		// more afterwards, and that extra release must not land while the
+		// owner is still waiting for the real vigils to drain.
+		<-s.goRoutineContext.Done()
+		return
+	}
+
+	// Same lock-order reason as in Destroy: drain the vigils before s.mu.
+	s.Vigil.WaitForActiveVigilsClosed()
+
+	s.mu.Lock()
+
+	// No writer is active any more and none can start, so the count is final.
+	// Anything still in the write buffer belongs to a treasure that is either
+	// counted here (a live value, which the close below flushes) or deleted
+	// (a pending delete marker, which the file deletion makes moot).
+	isEmpty := s.beaconKey.Count() == 0
+
+	// An explicit Destroy that started meanwhile owns the files: it deletes
+	// them whatever the count, so neither a second destroy nor a flush into
+	// the files it removes may run here.
+	s.closeMutex.Lock()
+	alreadyDestroyed := s.destroyed
+	if isEmpty {
+		s.destroyed = true
+	}
+	s.closeMutex.Unlock()
+
+	if alreadyDestroyed {
+		s.mu.Unlock()
+		<-s.goRoutineContext.Done()
+		return
+	}
+
+	if isEmpty {
+		slog.Info("DestroyIfEmpty: destroying the emptied swamp", "swamp", swampName)
+		s.StopSendingInformation()
+		s.StopSendingEvents()
+		s.destroyLocked()
+		s.mu.Unlock()
+		return
+	}
+
+	// A write landed while the vigils drained: keep it. finishClose takes its
+	// own locks, so s.mu is released first; nobody can mutate the swamp in
+	// between (closing is set and no vigil is active).
+	s.mu.Unlock()
+	slog.Info("DestroyIfEmpty: swamp is no longer empty, closing it instead of destroying",
+		"swamp", swampName, "treasures", s.beaconKey.Count())
+	s.finishClose()
+
+}
+
+// destroyLocked is the destroy teardown shared by Destroy and DestroyIfEmpty.
+// The caller has won the teardown (s.destroyed set by it), drained the vigils,
+// and holds s.mu.
+func (s *swamp) destroyLocked() {
+
+	swampName := s.name.Get()
+
 	// stops all goroutines inside the swamp
 	s.goRoutineCancelFunction()
 
@@ -2654,7 +2749,7 @@ func (s *swamp) DeleteTreasure(key string, shadowDelete bool) error {
 	if s.beaconKey.Count() == 0 {
 		// feloldjuk a vigiliát, mert nincs több treasure a swampban és a Destroy megkövetelei a Vigil feloldását
 		s.CeaseVigil()
-		s.Destroy()
+		s.DestroyIfEmpty()
 		return nil
 	}
 
@@ -2701,7 +2796,7 @@ func (s *swamp) CloneAndDeleteExpiredTreasures(howMany int32) ([]treasure.Treasu
 		slog.Info("CloneAndDeleteExpiredTreasures: auto-destroying empty swamp",
 			"swamp", s.name.Get())
 		s.CeaseVigil()
-		s.Destroy()
+		s.DestroyIfEmpty()
 	}
 
 	// return with the shifted treasures
@@ -2770,7 +2865,7 @@ func (s *swamp) CloneAndDeleteMatchingTreasures(beaconType BeaconType, order Bea
 	// Auto-destroy on empty, mirroring CloneAndDeleteExpiredTreasures.
 	if s.beaconKey.Count() == 0 {
 		s.CeaseVigil()
-		s.Destroy()
+		s.DestroyIfEmpty()
 	}
 
 	return shiftedTreasures, capReached, nil
@@ -2833,7 +2928,7 @@ func (s *swamp) CloneAndDeleteTreasuresByKeys(keys []string) ([]treasure.Treasur
 	// destroy the swamp if there is no treasure in it
 	if s.beaconKey.Count() == 0 {
 		s.CeaseVigil()
-		s.Destroy()
+		s.DestroyIfEmpty()
 	}
 
 	return result, nil
