@@ -1951,7 +1951,14 @@ func (g Gateway) Uint32SliceDelete(ctx context.Context, in *hydrapb.Uint32SliceD
 			// check the length of the slice in the treasure
 			// if the length is 0, we can delete the treasure
 			size, err := treasureObj.Uint32SliceSize()
-			if err != nil || size == 0 {
+			if err != nil {
+				// A failed size read is not an empty slice: the treasure holds
+				// other content (or none). Report it and never delete the
+				// treasure on an error.
+				errorsWhileDelete = append(errorsWhileDelete, fmt.Sprintf("key %s: %s", pair.GetKey(), err.Error()))
+				return
+			}
+			if size == 0 {
 				// delete the treasure
 				if err := swampObj.DeleteTreasure(pair.GetKey(), false); err != nil {
 					errorsWhileDelete = append(errorsWhileDelete, err.Error())
