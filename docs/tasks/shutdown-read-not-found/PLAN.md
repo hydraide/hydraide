@@ -88,12 +88,24 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
       Fix: every key is deleted under its guard with `DeleteTreasureGuarded` (no auto-destroy), and the emptied swamp
       is destroyed once after the loop through `DestroyIfEmpty`, as in `Uint32SliceDelete`.
       Test `TestGateway_Delete_KeyReportedDeletedIsGoneAfterRacingWrite` (deterministic, fails on the old handler).
-- [ ] 1b.7 Vigil lost wakeup: `CeaseVigil` broadcasts without `v.mu`, so a `WaitForActiveVigilsClosed` between its
+- [x] 1b.7 Vigil lost wakeup: `CeaseVigil` broadcasts without `v.mu`, so a `WaitForActiveVigilsClosed` between its
       count check and `Wait` can hang forever (Destroy/DestroyIfEmpty/Close depend on it). Fix with a test.
-- [ ] 1b.8 `Close`/idle eviction vs a stale explicit `Destroy` can still double-teardown (second closed event,
+      Fix: the release that brings the count to 0 broadcasts under `v.mu` (a leaf lock); the others stay lock-free.
+      Test `vigil.TestCeaseBetweenCheckAndWaitWakesTheWaiter` puts the cease into the window through a test hook
+      (deterministic; hangs on the old code).
+- [x] 1b.8 `Close`/idle eviction vs a stale explicit `Destroy` can still double-teardown (second closed event,
       files deleted under the next instance). Extend the `closedNotEmpty` protection to every close path. Test.
-- [ ] 1b.9 No garbage: when `DestroyIfEmpty` loses the teardown to idle eviction or GracefulStop `Close`, an emptied
+      Fix: `closedNotEmpty` became `closeOwnsTeardown`, set by `markClosing` (Close, idle eviction, DestroyIfEmpty).
+      A `Destroy` that finds it waits for the teardown and returns whether it destroyed the swamp; the gateway
+      retry destroys the fresh instance. Test `TestDestroy_StaleInstanceClosedByCloseIsNotTornDownAgain` (Close and
+      idle eviction).
+- [x] 1b.9 No garbage: when `DestroyIfEmpty` loses the teardown to idle eviction or GracefulStop `Close`, an emptied
       swamp is closed, not destroyed, and its file stays. An emptied swamp must never stay on disk. Test.
+      Fix: every close path (`finishClose`) first checks whether a delete emptied this instance; if so it waits for
+      the vigils, re-checks the count under `s.mu` and destroys the swamp when still empty (else flushes).
+      `DestroyIfEmpty` is now `markClosing` + `finishClose`. Tests `TestClose_RemovesOnlyAnEmptiedSwamp`,
+      `TestIdleClose_EmptiedSwampLeavesNoFile`, `TestClose_EmptiedSwampKeepsWriteThatLandsDuringClose`,
+      `hydra.TestIdleClose_EmptiedSwampIsGone`.
 - [x] 1b.4a Independent review round 1 of phase 1b (fixed capMu deadlock and stale Destroy, 467b7f3).
 - [ ] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
 
@@ -134,3 +146,6 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 | 2026-12-03 | 1b.5: fix the zero write interval lost update at the right layer | Fixed in the guard (IDs never reset), not in `SaveFunction` | Keeping the caller's guard through the immediate write would deadlock (the writer takes each treasure's guard). Unique IDs make the second release a no-op, the smallest change that restores mutual exclusion. `SaveFunction` still releases the caller's guard, so code after a zero-interval `Save` runs unguarded (side finding, not changed). |
 | 2026-12-03 | 1b.6: re-summon or defer the destroy | Deferred the destroy to after the loop; gateway helper `deleteKeyKeepSwamp` | No swamp API change, same pattern as `Uint32SliceDelete`; all keys are deleted in one live instance under the handler's vigil. |
 | 2026-12-03 | 1b.2 (Deviations row above): an explicit `Destroy` during a close still runs alongside it | Review 1b.4: when `DestroyIfEmpty` chose the close, a later `Destroy` waits for it and returns `false`; gateway `Destroy`/`DestroyBulk` summon again and destroy the fresh instance. `CloneAndDeleteMatchingTreasures` releases `capMu` before the auto-destroy | A `Destroy` on that stale instance sent a second closed event (can drop the next instance from hydra's map) and deleted the files the next instance loads. This pair was safe before the branch (the auto-destroy always destroyed). `capMu` held through the vigil drain deadlocked with a second Cap-bearing caller waiting for it with its vigil (pre-existing, same with `Destroy`). Close/idle vs `Destroy` is unchanged (pre-existing). |
+| 2026-12-03 | 1b.7: deterministic test | A `beforeWait` test hook field on the vigil struct (nil in production) | The window between the count check and `Wait` cannot be hit reliably from outside; the hook makes the test fail on every run of the old code. |
+| 2026-12-03 | 1b.8: a stale `Destroy` returns `false` | It returns whether the close path destroyed the swamp: `true` when the close found it emptied and destroyed it, `false` when it flushed | Returning `false` after a destroy would make the gateway summon a new empty swamp only to destroy it again. Also supersedes the 1b.2 row: an explicit `Destroy` that arrives while `DestroyIfEmpty` drains no longer takes the teardown over; it waits and reports the outcome. |
+| 2026-12-03 | 1b.9: every close that finds the swamp empty destroys it | Only a swamp emptied by a delete in this instance (`emptiedByDelete`); only those closes wait for the vigils | `Load` leaves a swamp empty when it cannot read its file (open or index error, logged only), so a count of 0 alone would let a close delete a file full of data. A never-written swamp and every swamp without a delete keep the old close (no file, no vigil wait). Pre-existing empty files (all keys deleted by an older version) are not removed. |

@@ -59,7 +59,9 @@ data as empty while the server was stopping.
   `ShiftByKeys` (since `v3.2.2`), the matching shift with an optional cap (since `v3.17.0`). The
   swamp now checks the count again once the running calls are done: still empty, it is destroyed
   as before; otherwise it closes normally with a flush, and the next call loads it from disk with
-  the new value. An explicit `Destroy` call still deletes the swamp unconditionally.
+  the new value. When a shutdown or an idle close takes over the teardown of such an emptied
+  swamp, it removes the swamp too (same count check), so no empty swamp is left on disk. An
+  explicit `Destroy` call still deletes the swamp unconditionally.
 - **Lost update on swamps with a zero write interval (pre-existing, older than every tagged server
   release in this repository, to `v3.19.10`):** with a zero write interval `Save` writes at once and
   releases the caller's treasure guard on the way; the caller then releases it once more. Guard IDs
@@ -69,6 +71,16 @@ data as empty while the server was stopping.
   change was missing. Seen with a `Uint32SlicePush` racing a `Uint32SliceDelete` on one key; any
   concurrent writes to one key of a zero write interval swamp were exposed. Guard IDs are now unique,
   so a second release has no effect.
+- **Hang while a swamp waits for its running calls (pre-existing, at least since `v2.1.1` to
+  `v3.19.10`):** the last running call of a swamp could finish exactly between the waiter's check
+  and its sleep; the wakeup was lost and the waiter slept forever. Affected: `Destroy`, the
+  auto-destroy of an emptied swamp, and the calls stuck behind them. Rare, timing-dependent.
+- **`Destroy` racing an idle close or a shutdown (pre-existing, at least since `v2.1.1` to
+  `v3.19.10`):** `Destroy`/`DestroyBulk` summon the swamp and destroy it in a second step. When the
+  idle close (or a shutdown close) took the swamp in between, the destroy ran a second teardown on
+  the closed instance: it could delete the files a newly loaded instance of the same swamp was
+  using and drop that new instance from the server's swamp list (its later writes lost). Now the
+  destroy waits for the close and, if the close kept the data, destroys the freshly loaded swamp.
 - **`Delete` with several keys reported a key deleted that stayed on disk:** when the first keys of
   the request emptied the swamp and a racing write kept it alive, the swamp closed mid-request and
   the later keys were deleted only in the closed instance. The swamp is now destroyed (when still
