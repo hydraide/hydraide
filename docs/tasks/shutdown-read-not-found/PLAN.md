@@ -73,11 +73,21 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 - [x] 1b.3 `Uint32SliceDelete`: after the loop, with no guard held, destroy the swamp through
       `DestroyIfEmpty` when it became empty (zero write interval and non-zero alike). Test: emptied swamp is
       gone (`IsExistSwamp` false, no `.hyd` left) and a racing push is never lost.
-- [ ] 1b.5 Zero write interval: a racing Uint32SlicePush and Uint32SliceDelete can lose an update after reload
+- [x] 1b.5 Zero write interval: a racing Uint32SlicePush and Uint32SliceDelete can lose an update after reload
       (seen without any destroy). Find the cause, check on `main` whether it is pre-existing or from this branch,
       fix with a test that fails on the old code.
-- [ ] 1b.6 Gateway `Delete` with several keys: if a mid-loop `DestroyIfEmpty` ends in a close (a racing write
+      Cause (pre-existing, same on `main`): with a zero write interval `SaveFunction` releases the caller's guard
+      before writing, and the handler's deferred release runs a second time. Guard IDs restarted at 1 whenever the
+      queue emptied, so the next holder got the same ID and the late release dropped its guard; the file writer then
+      failed `CanExecute` ("cannot encode treasure") and skipped a treasure it had already taken from the buffer.
+      Fix: guard IDs are never reset (`guard.go`). Tests: `guard.TestStaleReleaseKeepsNextHolder`,
+      `swamp.TestZeroWriteInterval_CallerReleaseAfterSaveKeepsNextHolder` (both fail on `main` and the old branch
+      code), the gateway racing test now runs for every write interval.
+- [x] 1b.6 Gateway `Delete` with several keys: if a mid-loop `DestroyIfEmpty` ends in a close (a racing write
       kept the swamp alive), later keys must not be reported deleted while they stay on disk.
+      Fix: every key is deleted under its guard with `DeleteTreasureGuarded` (no auto-destroy), and the emptied swamp
+      is destroyed once after the loop through `DestroyIfEmpty`, as in `Uint32SliceDelete`.
+      Test `TestGateway_Delete_KeyReportedDeletedIsGoneAfterRacingWrite` (deterministic, fails on the old handler).
 - [ ] 1b.4 Independent review of the phase 1b diff; full phase 3.1 test round again.
 
 ## Phase 3: verification
@@ -114,3 +124,5 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 | 2026-12-03 | 1.2: keep `Save` then delete | Delete before any `Save` when the slice is empty | With a zero write interval `SaveFunction` releases the guard, so the delete ran unguarded, skipped the delete marker and the key came back on reload (test `..._ZeroWriteIntervalDeleteSurvivesReload`). |
 | 2026-12-03 | 1b.2: `DestroyIfEmpty` like `Destroy`, re-check under `s.mu` | It takes the teardown like `Close` (`markClosing`), sets `destroyed` only when it really destroys, and a caller that finds the teardown already owned waits for it to finish instead of returning | The auto-destroy callers release their vigil inside the swamp and their gateway handler releases it once more afterwards. Returning at once (as `Destroy` does for a second caller) let that extra release drop another writer's vigil while the owner was still draining. An explicit `Destroy` that arrives during a close still runs alongside it, as it did with `Close` before. |
 | 2026-12-03 | 1b.1: test must fail on the old code | The swamp-level guard test "an emptied swamp is destroyed" was dropped; the gateway test `EmptiedSwampIsDestroyed` covers that outcome and fails on the phase 1 code | A destroy-outcome test at swamp level passes on the old code by design (the old code always destroyed). |
+| 2026-12-03 | 1b.5: fix the zero write interval lost update at the right layer | Fixed in the guard (IDs never reset), not in `SaveFunction` | Keeping the caller's guard through the immediate write would deadlock (the writer takes each treasure's guard). Unique IDs make the second release a no-op, the smallest change that restores mutual exclusion. `SaveFunction` still releases the caller's guard, so code after a zero-interval `Save` runs unguarded (side finding, not changed). |
+| 2026-12-03 | 1b.6: re-summon or defer the destroy | Deferred the destroy to after the loop; gateway helper `deleteKeyKeepSwamp` | No swamp API change, same pattern as `Uint32SliceDelete`; all keys are deleted in one live instance under the handler's vigil. |

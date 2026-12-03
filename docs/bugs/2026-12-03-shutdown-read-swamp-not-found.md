@@ -60,6 +60,20 @@ data as empty while the server was stopping.
   swamp now checks the count again once the running calls are done: still empty, it is destroyed
   as before; otherwise it closes normally with a flush, and the next call loads it from disk with
   the new value. An explicit `Destroy` call still deletes the swamp unconditionally.
+- **Lost update on swamps with a zero write interval (pre-existing, older than every tagged server
+  release in this repository, to `v3.19.10`):** with a zero write interval `Save` writes at once and
+  releases the caller's treasure guard on the way; the caller then releases it once more. Guard IDs
+  restarted at 1 whenever no one waited, so that second release could drop the guard of the next
+  caller of the same key. Two calls then ran on one key at the same time, and the file writer could
+  skip a change it had already taken from the write buffer: after a reload a value came back or a
+  change was missing. Seen with a `Uint32SlicePush` racing a `Uint32SliceDelete` on one key; any
+  concurrent writes to one key of a zero write interval swamp were exposed. Guard IDs are now unique,
+  so a second release has no effect.
+- **`Delete` with several keys reported a key deleted that stayed on disk:** when the first keys of
+  the request emptied the swamp and a racing write kept it alive, the swamp closed mid-request and
+  the later keys were deleted only in the closed instance. The swamp is now destroyed (when still
+  empty) only after every key of the request is deleted. This came with the safe destroy of this
+  release; older versions deleted the swamp files instead (the lost-write bug above).
 - **`Uint32SliceDelete` on a key without a uint32 slice:** a failed size read no longer deletes
   the treasure.
 - **`Uint32SliceIsValueExist`:** a key that holds no uint32 slice now returns
