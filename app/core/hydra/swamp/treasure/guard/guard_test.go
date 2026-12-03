@@ -110,3 +110,30 @@ func TestCanExecuteWithEmptyQueue(t *testing.T) {
 		t.Fatal("CanExecute with a released guard returned nil, want an error")
 	}
 }
+
+// TestStaleReleaseKeepsNextHolder covers a guard released twice by the same
+// caller. With a zero write interval swamp.SaveFunction releases the caller's
+// guard before it writes, and the caller's deferred release then runs a second
+// time. Guard IDs used to restart at 1 whenever the queue emptied, so the next
+// holder got the same ID and that late second release dropped ITS guard: a
+// third caller then ran alongside it, and a racing Uint32SlicePush and
+// Uint32SliceDelete lost an update. A released ID must never match a later
+// holder's ID.
+func TestStaleReleaseKeepsNextHolder(t *testing.T) {
+	g := New()
+
+	first := g.StartTreasureGuard(true)
+	g.ReleaseTreasureGuard(first)
+
+	second := g.StartTreasureGuard(true)
+	// the first caller's late, second release
+	g.ReleaseTreasureGuard(first)
+
+	if err := g.CanExecute(second); err != nil {
+		t.Fatalf("a stale release dropped the current holder's guard: %v", err)
+	}
+	if third := g.StartTreasureGuard(false); third != 0 {
+		t.Fatalf("a third caller got the guard (id %d) while the second still holds it", third)
+	}
+	g.ReleaseTreasureGuard(second)
+}

@@ -225,11 +225,15 @@ func TestGateway_Uint32SliceDelete_EmptiedSwampIsDestroyed(t *testing.T) {
 // teardown must turn it into a normal close, never be deleted with the files:
 // the value is read back from disk, by a fresh summon.
 //
-// Buffered write interval only, as before: the same race on a zero write
-// interval swamp loses an update on reload even without any destroy (a
-// separate, pre-existing problem of the immediate-write path).
+// With a zero write interval this race also lost an update on reload (the
+// delete of 1, or the push of 2): Save releases the caller's guard before it
+// writes, the handler's deferred release then ran a second time, and guard
+// IDs restarted at 1 whenever the queue emptied, so that late release dropped
+// the next holder's guard (the file writer's, which then skipped the
+// treasure it had already taken from the write buffer). See
+// guard.TestStaleReleaseKeepsNextHolder.
 func TestGateway_Uint32SliceDelete_RacingPushKeepsValue(t *testing.T) {
-	for _, tc := range writeIntervalCases[1:] {
+	for _, tc := range writeIntervalCases {
 		t.Run(tc.label, func(t *testing.T) {
 			base := newUint32DeleteRig(t, "u32-delete-race", tc.writeIntervalSec)
 			ctx := context.Background()

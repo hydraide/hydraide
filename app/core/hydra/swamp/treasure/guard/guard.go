@@ -173,9 +173,12 @@ func (g *guard) ReleaseTreasureGuard(guardID ID) {
 
 	if len(g.waitForUnlock) > 0 && g.waitForUnlock[0] == int64(guardID) {
 		g.waitForUnlock = g.waitForUnlock[1:]
-		if len(g.waitForUnlock) == 0 {
-			atomic.StoreInt64(&g.largestGuardID, 0)
-		}
+		// largestGuardID is never reset: IDs must stay unique for the life of
+		// the guard. A caller may release its ID twice (with a zero write
+		// interval swamp.SaveFunction releases the caller's guard, then the
+		// caller's deferred release runs). Restarting the IDs at 1 on an empty
+		// queue handed the next holder that same ID, and the late release
+		// dropped the next holder's guard.
 		g.cond.Broadcast()
 		return
 	}
