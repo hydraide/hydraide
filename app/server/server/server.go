@@ -73,8 +73,8 @@ type server struct {
 	// shutdownCtx is cancelled at the very start of Stop(). Stream RPCs
 	// (Subscribe*) listen on it so they can exit promptly and let
 	// grpcServer.GracefulStop() return instead of blocking forever.
-	shutdownCtx       context.Context
-	shutdownCancel    context.CancelFunc
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 }
 
 // gRPCGracefulStopTimeout caps how long we wait for in-flight RPCs to finish
@@ -87,28 +87,36 @@ const gRPCGracefulStopTimeout = 60 * time.Second
 // the engine is shutting down. Anything not on this list is rejected with
 // codes.Unavailable as soon as MarkShuttingDown() flips the flag.
 //
-// Rule of thumb: read-only and observability methods stay open; anything that
-// can mutate Swamp state (Set / Delete / Destroy / Lock / Increment / patch /
-// Uint32Slice push|delete / RegisterSwamp / DeRegisterSwamp / CompactSwamp /
-// Shift*) is rejected so the on-disk state can be flushed cleanly.
+// Rule of thumb: read-only and observability methods pass the interceptor;
+// anything that can mutate Swamp state (Set / Delete / Destroy / Lock /
+// Increment / patch / Uint32Slice push|delete / RegisterSwamp /
+// DeRegisterSwamp / CompactSwamp / Shift*) is rejected here so the on-disk
+// state can be flushed cleanly.
+//
+// Passing the interceptor does NOT mean a read is served. Every read that
+// touches a swamp goes through hydra.IsExistSwamp or hydra.SummonSwamp, and
+// both refuse with ErrorHydraIsShuttingDown from the same flag, which the
+// gateway maps to codes.Unavailable. So once the flag is set, swamp reads get
+// codes.Unavailable too; only RPCs that already hold their swamp finish.
+// Heartbeat and the telemetry methods, which touch no swamp, keep answering.
 var shutdownWriteAllowlist = map[string]struct{}{
-	"Heartbeat":              {},
-	"Get":                    {},
-	"GetAll":                 {},
-	"GetByIndex":             {},
-	"GetByKeys":              {},
-	"GetByIndexStream":       {},
+	"Heartbeat":                {},
+	"Get":                      {},
+	"GetAll":                   {},
+	"GetByIndex":               {},
+	"GetByKeys":                {},
+	"GetByIndexStream":         {},
 	"GetByIndexStreamFromMany": {},
-	"GetStream":              {},
-	"Count":                  {},
-	"IsSwampExist":           {},
-	"IsKeyExist":             {},
-	"AreKeysExist":           {},
-	"Uint32SliceSize":        {},
-	"Uint32SliceIsValueExist": {},
-	"GetTelemetryHistory":    {},
-	"GetErrorDetails":        {},
-	"GetTelemetryStats":      {},
+	"GetStream":                {},
+	"Count":                    {},
+	"IsSwampExist":             {},
+	"IsKeyExist":               {},
+	"AreKeysExist":             {},
+	"Uint32SliceSize":          {},
+	"Uint32SliceIsValueExist":  {},
+	"GetTelemetryHistory":      {},
+	"GetErrorDetails":          {},
+	"GetTelemetryStats":        {},
 	// Subscribe* are intentionally NOT here: shutdown context cancels them
 	// directly inside the gateway so they exit with Unavailable.
 }
@@ -179,7 +187,9 @@ func (s *server) Start() error {
 	// rejectIfShuttingDown returns a non-nil error when the engine is shutting
 	// down AND the requested method is not on shutdownWriteAllowlist. The
 	// returned error is codes.Unavailable so clients can retry on a healthy
-	// instance. Reads keep flowing during the shutdown drain window.
+	// instance. Allowlisted reads pass here but still get codes.Unavailable
+	// from the gateway as soon as they touch a swamp (see
+	// shutdownWriteAllowlist).
 	rejectIfShuttingDown := func(fullMethod string) error {
 		hydraIface := s.zeusInterface.GetHydra()
 		if hydraIface == nil || !hydraIface.IsShuttingDown() {
@@ -411,7 +421,10 @@ func (s *server) Start() error {
 // from hydraidectl/systemd:
 //
 //  1. Mark Hydra as shutting down. The interceptors immediately start rejecting
-//     new writes with codes.Unavailable; reads keep flowing.
+//     new writes with codes.Unavailable. New swamp reads get codes.Unavailable
+//     as well (hydra refuses IsExistSwamp and SummonSwamp from the same
+//     flag); only RPCs that already hold their swamp, Heartbeat and the
+//     telemetry methods are served during the drain.
 //  2. Cancel shutdownCtx. Subscribe* stream handlers exit promptly.
 //  3. grpcServer.GracefulStop() — wait up to gRPCGracefulStopTimeout for the
 //     remaining in-flight unary RPCs to finish. After that fire-stop the gRPC
