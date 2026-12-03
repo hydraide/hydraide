@@ -223,3 +223,43 @@ func TestGateway_Uint32SliceDelete_ZeroWriteIntervalDeleteSurvivesReload(t *test
 	require.True(t, other.GetIsExist(), "the untouched key must survive the reload")
 	require.Equal(t, []uint32{7}, other.GetUint32Slice())
 }
+
+// TestGateway_Uint32SliceIsValueExist_NonSliceKeyIsError covers a key that
+// holds other content (here a string). The handler used to ignore the slice
+// read error and answer IsExist=false, so "the key is not a uint32 slice" read
+// as "the value is not in the slice". It must be reported as an error.
+func TestGateway_Uint32SliceIsValueExist_NonSliceKeyIsError(t *testing.T) {
+	rig := newStreamVigilRig(t, "u32-isexist-err", "realm", "sw-1")
+	rig.summonAndSeed(t, "k")
+
+	resp, err := rig.gw.Uint32SliceIsValueExist(context.Background(), &hydrapb.Uint32SliceIsValueExistRequest{
+		IslandID: rig.islandID, SwampName: rig.swampName, Key: "k", Value: 1,
+	})
+	require.Error(t, err, "a non-slice key must not answer IsExist=false (resp: %v)", resp)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+}
+
+// TestGateway_Uint32SliceIsValueExist_PresentAndAbsent guards the normal path:
+// a value in the slice answers true, a value not in it answers false.
+func TestGateway_Uint32SliceIsValueExist_PresentAndAbsent(t *testing.T) {
+	rig := newStreamVigilRig(t, "u32-isexist-ok", "realm", "sw-1")
+	ctx := context.Background()
+
+	_, err := rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{
+		IslandID:      rig.islandID,
+		SwampName:     rig.swampName,
+		KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "k", Values: []uint32{7, 9}}},
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		value uint32
+		want  bool
+	}{{7, true}, {9, true}, {8, false}} {
+		resp, err := rig.gw.Uint32SliceIsValueExist(ctx, &hydrapb.Uint32SliceIsValueExistRequest{
+			IslandID: rig.islandID, SwampName: rig.swampName, Key: "k", Value: tc.value,
+		})
+		require.NoError(t, err, "value %d", tc.value)
+		require.Equal(t, tc.want, resp.GetIsExist(), "value %d", tc.value)
+	}
+}

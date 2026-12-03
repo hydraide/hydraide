@@ -1451,19 +1451,10 @@ func (g Gateway) Count(ctx context.Context, in *hydrapb.CountRequest) (*hydrapb.
 			slog.Debug("Count: checkSwampName failed",
 				"swamp", swampIdentifier.GetSwampName(),
 				"error", err)
-			// Ellenőrizzük, hogy a hiba állapota 'NotFound' kódú-e
-			if st, ok := status.FromError(err); ok && st.Code() == codes.NotFound {
-				// this is not an error, just a swamp that does not exist
-				response = append(response, &hydrapb.CountSwamp{
-					SwampName: swampIdentifier.GetSwampName(),
-					Count:     0,
-					IsExist:   false,
-				})
-			} else {
-				// return with grpc error message
-				return nil, err
-			}
-			continue
+			// Returned as-is: a missing swamp is FailedPrecondition, which the
+			// SDK maps to ErrCodeSwampNotFound; a failed existence check is
+			// Unavailable or Internal.
+			return nil, err
 		}
 
 		swamps = append(swamps, &SwampIdentifier{
@@ -2067,6 +2058,12 @@ func (g Gateway) Uint32SliceIsValueExist(ctx context.Context, in *hydrapb.Uint32
 	}
 
 	sl, err := treasureObj.Uint32SliceGetAll()
+	if err != nil {
+		// The key holds other content (or none), so the slice could not be
+		// read: that is not "value not present". Same code as Uint32SliceSize
+		// for the same treasure error.
+		return nil, status.Error(codes.FailedPrecondition, fmt.Sprintf("the treasure type is not slice. err: %s", err.Error()))
+	}
 	for _, value := range sl {
 		if value == in.GetValue() {
 			return &hydrapb.Uint32SliceIsValueExistResponse{IsExist: true}, nil
