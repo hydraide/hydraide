@@ -109,6 +109,10 @@ func TestGateway_ExistenceCheckDuringShutdown_IsNotSwampNotFound(t *testing.T) {
 			_, err := gw.GetByKeys(ctx, &hydrapb.GetByKeysRequest{IslandID: id, SwampName: sw, Keys: []string{"k"}})
 			return err
 		},
+		"ShiftByKeys": func() error {
+			_, err := gw.ShiftByKeys(ctx, &hydrapb.ShiftByKeysRequest{IslandID: id, SwampName: sw, Keys: []string{"k"}})
+			return err
+		},
 		"Count": func() error {
 			_, err := gw.Count(ctx, &hydrapb.CountRequest{Swamps: []*hydrapb.CountRequest_SwampIdentifier{{IslandID: id, SwampName: sw}}})
 			return err
