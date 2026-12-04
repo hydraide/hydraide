@@ -3514,6 +3514,9 @@ type ProfileSaveBatchIteratorFunc func(swampName name.Name, err error) error
 //   - Groups operations by target server based on Swamp name hashing
 //   - Executes batch Set and Delete operations per server
 //   - Calls the `iterator` function for each Swamp with success or error status
+//   - A Swamp whose deletable-field cleanup fails (e.g. the server cannot open
+//     it) gets that error through the iterator and is not saved; the other
+//     Swamps of the batch are still cleaned up and saved
 //
 // 📦 Model Requirements:
 //   - Each model must be a pointer to a struct
@@ -3621,14 +3624,25 @@ func (h *hydraidego) ProfileSaveBatch(ctx context.Context, swampNames []name.Nam
 	}
 
 	// Step 1: Handle deletable keys first (if any)
+	//
+	// The server's Delete answers a swamp it cannot open (e.g. a swamp whose
+	// file fails to load) by failing the whole RPC, after it already deleted
+	// the keys of the swamps before it. So one bad swamp must not stop the
+	// batch: when a server's grouped delete fails, every swamp of that group
+	// is retried on its own (a repeated delete of the same keys is harmless),
+	// and only the swamps whose delete still fails are reported through the
+	// iterator and left out of the Set below.
+	deleteFailed := make(map[string]error)
 	if len(deleteRequests) > 0 {
 		// Group delete requests by server
 		type deleteGroup struct {
 			client hydraidepbgo.HydraideServiceClient
 			swamps []*hydraidepbgo.DeleteRequest_SwampKeys
+			names  []name.Name
 		}
 
 		serverDeleteGroups := make(map[string]*deleteGroup)
+		groupOrder := make([]string, 0)
 
 		for _, delReq := range deleteRequests {
 			clientAndHost := h.client.GetServiceClientAndHost(delReq.swampName)
@@ -3638,6 +3652,7 @@ func (h *hydraidego) ProfileSaveBatch(ctx context.Context, swampNames []name.Nam
 					client: clientAndHost.GrpcClient,
 					swamps: make([]*hydraidepbgo.DeleteRequest_SwampKeys, 0),
 				}
+				groupOrder = append(groupOrder, clientAndHost.Host)
 			}
 
 			serverDeleteGroups[clientAndHost.Host].swamps = append(serverDeleteGroups[clientAndHost.Host].swamps, &hydraidepbgo.DeleteRequest_SwampKeys{
@@ -3645,35 +3660,43 @@ func (h *hydraidego) ProfileSaveBatch(ctx context.Context, swampNames []name.Nam
 				SwampName: delReq.swampName.Get(),
 				Keys:      delReq.deletableKeys,
 			})
+			serverDeleteGroups[clientAndHost.Host].names = append(serverDeleteGroups[clientAndHost.Host].names, delReq.swampName)
 		}
 
 		// Execute delete requests per server
-		for _, delGroup := range serverDeleteGroups {
+		for _, host := range groupOrder {
+			delGroup := serverDeleteGroups[host]
 			_, err := delGroup.client.Delete(ctx, &hydraidepbgo.DeleteRequest{
 				Swamps: delGroup.swamps,
 			})
-
-			if err != nil {
-				if s, ok := status.FromError(err); ok {
-					switch s.Code() {
-					case codes.Aborted:
-						return NewError(ErrorShuttingDown, errorMessageShuttingDown)
-					case codes.Unavailable:
-						return NewError(ErrCodeConnectionError, errorMessageConnectionError)
-					case codes.DeadlineExceeded:
-						return NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
-					case codes.Canceled:
-						return NewError(ErrCodeCtxClosedByClient, errorMessageCtxClosedByClient)
-					case codes.FailedPrecondition:
-						// a swamp that does not exist yet has no stale key to delete
-						continue
-					default:
-						// any other failure (e.g. Internal) left stale fields in
-						// place: report it instead of saving as if it worked
-						return statusToError(err)
-					}
+			if profileDeleteError(err) == nil {
+				continue
+			}
+			if len(delGroup.swamps) == 1 || ctx.Err() != nil {
+				// nothing to narrow down, or the context is gone and every
+				// retry would fail the same way
+				for _, n := range delGroup.names {
+					deleteFailed[n.Get()] = profileDeleteError(err)
 				}
-				return statusToError(err)
+				continue
+			}
+			for i, swampKeys := range delGroup.swamps {
+				_, err := delGroup.client.Delete(ctx, &hydraidepbgo.DeleteRequest{
+					Swamps: []*hydraidepbgo.DeleteRequest_SwampKeys{swampKeys},
+				})
+				if derr := profileDeleteError(err); derr != nil {
+					deleteFailed[delGroup.names[i].Get()] = derr
+				}
+			}
+		}
+
+		// Report the swamps whose stale keys could not be deleted: their Set
+		// is skipped, a save after a failed delete would keep stale fields
+		for _, delReq := range deleteRequests {
+			if derr, failed := deleteFailed[delReq.swampName.Get()]; failed {
+				if iterErr := iterator(delReq.swampName, derr); iterErr != nil {
+					return iterErr
+				}
 			}
 		}
 	}
@@ -3689,6 +3712,9 @@ func (h *hydraidego) ProfileSaveBatch(ctx context.Context, swampNames []name.Nam
 	serverSetGroups := make(map[string]*setGroup)
 
 	for _, setReq := range setRequests {
+		if _, failed := deleteFailed[setReq.swampName.Get()]; failed {
+			continue
+		}
 		clientAndHost := h.client.GetServiceClientAndHost(setReq.swampName)
 
 		if _, ok := serverSetGroups[clientAndHost.Host]; !ok {
@@ -3766,6 +3792,34 @@ func (h *hydraidego) ProfileSaveBatch(ctx context.Context, swampNames []name.Nam
 	}
 
 	return nil
+}
+
+// profileDeleteError maps the error of the delete step of a profile save. A
+// missing swamp (FailedPrecondition) has no stale key to delete and is no
+// error; every other failure is, because saving after it would keep stale
+// fields in place.
+func profileDeleteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	s, ok := status.FromError(err)
+	if !ok {
+		return statusToError(err)
+	}
+	switch s.Code() {
+	case codes.Aborted:
+		return NewError(ErrorShuttingDown, errorMessageShuttingDown)
+	case codes.Unavailable:
+		return NewError(ErrCodeConnectionError, errorMessageConnectionError)
+	case codes.DeadlineExceeded:
+		return NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
+	case codes.Canceled:
+		return NewError(ErrCodeCtxClosedByClient, errorMessageCtxClosedByClient)
+	case codes.FailedPrecondition:
+		return nil
+	default:
+		return statusToError(err)
+	}
 }
 
 // ProfileRead loads a complete profile-like struct from a Swamp, field by field.

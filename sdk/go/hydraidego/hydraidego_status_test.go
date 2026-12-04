@@ -48,6 +48,10 @@ type fakeService struct {
 	isKeyExist              func() (*hydraidepbgo.IsKeyExistResponse, error)
 	heartbeat               func() (*hydraidepbgo.HeartbeatResponse, error)
 
+	// request-aware variants, used instead of deleteFn / setFn when set
+	deleteReq func(*hydraidepbgo.DeleteRequest) (*hydraidepbgo.DeleteResponse, error)
+	setReq    func(*hydraidepbgo.SetRequest) (*hydraidepbgo.SetResponse, error)
+
 	setCalls int
 }
 
@@ -57,11 +61,17 @@ func (f *fakeService) Uint32SliceIsValueExist(context.Context, *hydraidepbgo.Uin
 func (f *fakeService) Uint32SliceSize(context.Context, *hydraidepbgo.Uint32SliceSizeRequest, ...grpc.CallOption) (*hydraidepbgo.Uint32SliceSizeResponse, error) {
 	return f.uint32SliceSize()
 }
-func (f *fakeService) Delete(context.Context, *hydraidepbgo.DeleteRequest, ...grpc.CallOption) (*hydraidepbgo.DeleteResponse, error) {
+func (f *fakeService) Delete(_ context.Context, in *hydraidepbgo.DeleteRequest, _ ...grpc.CallOption) (*hydraidepbgo.DeleteResponse, error) {
+	if f.deleteReq != nil {
+		return f.deleteReq(in)
+	}
 	return f.deleteFn()
 }
-func (f *fakeService) Set(context.Context, *hydraidepbgo.SetRequest, ...grpc.CallOption) (*hydraidepbgo.SetResponse, error) {
+func (f *fakeService) Set(_ context.Context, in *hydraidepbgo.SetRequest, _ ...grpc.CallOption) (*hydraidepbgo.SetResponse, error) {
 	f.setCalls++
+	if f.setReq != nil {
+		return f.setReq(in)
+	}
 	return f.setFn()
 }
 func (f *fakeService) Get(context.Context, *hydraidepbgo.GetRequest, ...grpc.CallOption) (*hydraidepbgo.GetResponse, error) {
@@ -309,6 +319,9 @@ func TestProfileSave_DeleteStepMissingSwampStillSaves(t *testing.T) {
 	assert.Equal(t, 1, svc.setCalls)
 }
 
+// A failed delete step is reported for that swamp through the iterator and
+// its Set is skipped (a save after a failed delete keeps stale fields).
+// Before F2 it was the top-level error of the whole batch.
 func TestProfileSaveBatch_DeleteStepInternalIsAnError(t *testing.T) {
 	svc := &fakeService{
 		deleteFn: func() (*hydraidepbgo.DeleteResponse, error) {
@@ -320,11 +333,130 @@ func TestProfileSaveBatch_DeleteStepInternalIsAnError(t *testing.T) {
 	}
 	sdk := newFakeSDK(svc)
 
+	got := map[string]error{}
 	err := sdk.ProfileSaveBatch(context.Background(), []name.Name{testSwamp()}, []any{&statusProfile{Count: 3}},
-		func(name.Name, error) error { return nil })
-	require.Error(t, err)
-	assert.Equal(t, ErrCodeInternalDatabaseError, GetErrorCode(err))
+		func(n name.Name, err error) error { got[n.Get()] = err; return nil })
+	require.NoError(t, err)
+	require.Contains(t, got, testSwamp().Get())
+	assert.Equal(t, ErrCodeInternalDatabaseError, GetErrorCode(got[testSwamp().Get()]))
 	assert.Equal(t, 0, svc.setCalls)
+}
+
+// fakeDeleteServer answers Delete like the gateway: swamps are processed in
+// order, and the first swamp it cannot open fails the whole RPC after the
+// earlier swamps' keys were already deleted. Set records the saved swamps.
+type fakeDeleteServer struct {
+	bad     map[string]bool
+	deleted map[string]int
+	saved   map[string]int
+}
+
+func newFakeDeleteServer(bad ...string) *fakeDeleteServer {
+	f := &fakeDeleteServer{bad: map[string]bool{}, deleted: map[string]int{}, saved: map[string]int{}}
+	for _, b := range bad {
+		f.bad[b] = true
+	}
+	return f
+}
+
+func (f *fakeDeleteServer) service() *fakeService {
+	return &fakeService{
+		deleteReq: func(in *hydraidepbgo.DeleteRequest) (*hydraidepbgo.DeleteResponse, error) {
+			for _, sw := range in.GetSwamps() {
+				if f.bad[sw.GetSwampName()] {
+					return nil, grpcErr(codes.Internal)
+				}
+				f.deleted[sw.GetSwampName()]++
+			}
+			return &hydraidepbgo.DeleteResponse{}, nil
+		},
+		setReq: func(in *hydraidepbgo.SetRequest) (*hydraidepbgo.SetResponse, error) {
+			for _, sw := range in.GetSwamps() {
+				f.saved[sw.GetSwampName()]++
+			}
+			return &hydraidepbgo.SetResponse{}, nil
+		},
+	}
+}
+
+func batchSwamps(names ...string) []name.Name {
+	out := make([]name.Name, 0, len(names))
+	for _, n := range names {
+		out = append(out, name.New().Sanctuary("status").Realm("batch").Swamp(n))
+	}
+	return out
+}
+
+// F2: one swamp that the server cannot open must not stop the batch. The
+// healthy swamps get both their delete and their Set, the bad one is reported
+// through the iterator and not saved, and the batch itself succeeds.
+func TestProfileSaveBatch_OneBadSwampDoesNotBlockTheOthers(t *testing.T) {
+	swamps := batchSwamps("good-1", "bad", "good-2")
+	models := []any{&statusProfile{Count: 1}, &statusProfile{Count: 2}, &statusProfile{Count: 3}}
+	bad := swamps[1].Get()
+
+	check := func(t *testing.T, srv map[string]*fakeDeleteServer, sdk Hydraidego) {
+		t.Helper()
+		got := map[string]error{}
+		err := sdk.ProfileSaveBatch(context.Background(), swamps, models,
+			func(n name.Name, err error) error { got[n.Get()] = err; return nil })
+		require.NoError(t, err, "one bad swamp must not fail the whole batch")
+		require.Len(t, got, 3, "every swamp is reported exactly once")
+		assert.Equal(t, ErrCodeInternalDatabaseError, GetErrorCode(got[bad]))
+		deleted, saved := map[string]int{}, map[string]int{}
+		for _, s := range srv {
+			for k, v := range s.deleted {
+				deleted[k] += v
+			}
+			for k, v := range s.saved {
+				saved[k] += v
+			}
+		}
+		for _, sw := range []name.Name{swamps[0], swamps[2]} {
+			assert.NoError(t, got[sw.Get()], sw.Get())
+			assert.GreaterOrEqual(t, deleted[sw.Get()], 1, "stale fields of %s must be deleted", sw.Get())
+			assert.Equal(t, 1, saved[sw.Get()], "%s must be saved once", sw.Get())
+		}
+		assert.Zero(t, saved[bad], "the bad swamp must not be saved after its failed delete")
+	}
+
+	t.Run("one server", func(t *testing.T) {
+		srv := newFakeDeleteServer(bad)
+		check(t, map[string]*fakeDeleteServer{"one": srv}, newFakeSDK(srv.service()))
+	})
+
+	t.Run("one server per swamp", func(t *testing.T) {
+		srv := map[string]*fakeDeleteServer{}
+		mc := &multiClient{byName: map[string]*fakeService{}}
+		for _, sw := range swamps {
+			s := newFakeDeleteServer(bad)
+			srv[sw.Get()] = s
+			mc.byName[sw.Get()] = s.service()
+		}
+		check(t, srv, New(mc))
+	})
+}
+
+// A missing swamp on the delete step is still no error, also in a batch.
+func TestProfileSaveBatch_DeleteStepMissingSwampStillSaves(t *testing.T) {
+	saved := 0
+	svc := &fakeService{
+		deleteFn: func() (*hydraidepbgo.DeleteResponse, error) {
+			return nil, grpcErr(codes.FailedPrecondition)
+		},
+		setReq: func(in *hydraidepbgo.SetRequest) (*hydraidepbgo.SetResponse, error) {
+			saved += len(in.GetSwamps())
+			return &hydraidepbgo.SetResponse{}, nil
+		},
+	}
+	sdk := newFakeSDK(svc)
+	swamps := batchSwamps("a", "b")
+	var errs []error
+	require.NoError(t, sdk.ProfileSaveBatch(context.Background(), swamps,
+		[]any{&statusProfile{Count: 1}, &statusProfile{Count: 2}},
+		func(_ name.Name, err error) error { errs = append(errs, err); return nil }))
+	assert.Equal(t, []error{nil, nil}, errs)
+	assert.Equal(t, 2, saved)
 }
 
 // ---------- Subscribe ----------
