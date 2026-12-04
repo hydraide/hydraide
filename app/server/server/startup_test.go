@@ -1,6 +1,8 @@
 package server
 
 import (
+	"fmt"
+	"math/rand"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -75,9 +77,9 @@ func TestStart_MissingCertificate_ReturnsError(t *testing.T) {
 // gRPC shutdown, and the port stayed bound.
 func TestStop_RightAfterStart_ReleasesPort(t *testing.T) {
 	for i := 0; i < 3; i++ {
-		port, err := freePort()
+		port, err := freePortOutsideEphemeralRange()
 		if err != nil {
-			t.Fatalf("freePort: %v", err)
+			t.Fatalf("freePortOutsideEphemeralRange: %v", err)
 		}
 		srv := New(startupTestConfig(t, port))
 		if err := srv.Start(); err != nil {
@@ -91,4 +93,23 @@ func TestStop_RightAfterStart_ReleasesPort(t *testing.T) {
 		}
 		_ = lis.Close()
 	}
+}
+
+// freePortOutsideEphemeralRange returns a free port below the Linux ephemeral
+// range (32768 and up). freePort hands out an ephemeral port, and the kernel
+// can give that same port to any outgoing connection on the machine (other
+// tests running in parallel open many) between Stop and the re-bind check,
+// which made TestStop_RightAfterStart_ReleasesPort fail without a server bug.
+func freePortOutsideEphemeralRange() (int, error) {
+	base := 20000 + rand.Intn(10000)
+	for i := 0; i < 2000; i++ {
+		port := 20000 + (base-20000+i)%12000
+		l, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+		if err != nil {
+			continue
+		}
+		_ = l.Close()
+		return port, nil
+	}
+	return 0, fmt.Errorf("no free port between 20000 and 32000")
 }
