@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1279,33 +1280,53 @@ func (g Gateway) DestroyBulk(stream hydrapb.HydraideService_DestroyBulkServer) e
 		go func() {
 			defer wg.Done()
 			for target := range workCh {
-				swampName := name.Load(target.GetSwampName())
-				// Destroy reports false when a close flushed the summoned
-				// instance first: destroy the freshly loaded one
-				var summonErr error
-				for {
-					swampInterface, err := hydraInterface.SummonSwamp(stream.Context(), target.GetIslandID(), swampName)
-					if err != nil {
-						summonErr = err
-						break
+				destroyBulkTarget(target, func(target *hydrapb.DestroyBulkTarget) {
+					if destroyBulkTargetHook != nil {
+						destroyBulkTargetHook(target)
 					}
-					if swampInterface.Destroy() {
-						break
+					swampName := name.Load(target.GetSwampName())
+					// Destroy reports false when a close flushed the summoned
+					// instance first: destroy the freshly loaded one
+					var summonErr error
+					for {
+						swampInterface, err := hydraInterface.SummonSwamp(stream.Context(), target.GetIslandID(), swampName)
+						if err != nil {
+							summonErr = err
+							break
+						}
+						if swampInterface.Destroy() {
+							break
+						}
 					}
-				}
-				if summonErr != nil {
+					if summonErr != nil {
+						failed.Add(1)
+						lastError.Store(fmt.Sprintf("%s: %v", target.GetSwampName(), summonErr))
+						return
+					}
+					destroyed.Add(1)
+				}, func(target *hydrapb.DestroyBulkTarget, r any) {
 					failed.Add(1)
-					lastError.Store(fmt.Sprintf("%s: %v", target.GetSwampName(), summonErr))
-					continue
-				}
-				destroyed.Add(1)
+					lastError.Store(fmt.Sprintf("%s: internal panic: %v", target.GetSwampName(), r))
+				})
 			}
 		}()
 	}
 
+	// A panic on the handler's own goroutine (recovered by the gRPC
+	// interceptor) must still stop the workers and the progress reporter, or
+	// they would wait on workCh forever. closeWork and stopReporter are safe to
+	// call more than once.
+	var closeWorkOnce, stopProgressOnce sync.Once
+	closeWork := func() { closeWorkOnce.Do(func() { close(workCh) }) }
+
 	// Progress reporter goroutine
 	stopProgress := make(chan struct{})
 	progressDone := make(chan struct{})
+	stopReporter := func() { stopProgressOnce.Do(func() { close(stopProgress) }) }
+	defer func() {
+		stopReporter()
+		closeWork()
+	}()
 	go func() {
 		defer close(progressDone)
 		ticker := time.NewTicker(200 * time.Millisecond)
@@ -1335,9 +1356,9 @@ func (g Gateway) DestroyBulk(stream hydrapb.HydraideService_DestroyBulkServer) e
 			break
 		}
 		if err != nil {
-			close(stopProgress)
+			stopReporter()
 			<-progressDone
-			close(workCh)
+			closeWork()
 			wg.Wait()
 			return err
 		}
@@ -1348,11 +1369,11 @@ func (g Gateway) DestroyBulk(stream hydrapb.HydraideService_DestroyBulkServer) e
 	}
 
 	// All targets received, close work channel and wait for workers
-	close(workCh)
+	closeWork()
 	wg.Wait()
 
 	// Stop progress reporter
-	close(stopProgress)
+	stopReporter()
 	<-progressDone
 
 	// Send final response
@@ -3464,4 +3485,22 @@ func categorizeErrorCode(code, msg string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// destroyBulkTargetHook is a test hook run at the start of every DestroyBulk
+// target on its worker goroutine. Nil in production.
+var destroyBulkTargetHook func(*hydrapb.DestroyBulkTarget)
+
+// destroyBulkTarget runs one DestroyBulk target on a worker goroutine. A panic
+// there is not on the handler's stack, so the gRPC recover interceptor cannot
+// catch it and it would stop the whole server: it is recovered here, logged
+// with its stack, and counted as a failed target through onPanic.
+func destroyBulkTarget(target *hydrapb.DestroyBulkTarget, run func(*hydrapb.DestroyBulkTarget), onPanic func(*hydrapb.DestroyBulkTarget, any)) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("DestroyBulk worker panic", "swamp", target.GetSwampName(), "error", r, "stack", string(debug.Stack()))
+			onPanic(target, r)
+		}
+	}()
+	run(target)
 }

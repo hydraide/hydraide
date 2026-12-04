@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"sync/atomic"
 	"testing"
 
@@ -83,4 +84,58 @@ func TestGateway_HandlerPanic_StreamReachesClientAsError(t *testing.T) {
 	require.NoError(t, stream.CloseSend())
 	_, err = stream.Recv()
 	requirePanicStatus(t, err, "DestroyBulk")
+}
+
+// TestGateway_DestroyBulk_WorkerPanicIsAFailedTarget (6.35): DestroyBulk runs
+// its targets on worker goroutines started with a bare go statement. A panic
+// there is not on the handler's stack, so neither handlePanic nor the recover
+// interceptor saw it and it stopped the whole server. It is now recovered on
+// the worker, counted as a failed target, and the server keeps serving.
+func TestGateway_DestroyBulk_WorkerPanicIsAFailedTarget(t *testing.T) {
+	rig := newUint32DeleteRig(t, "destroy-bulk-worker-panic", 0)
+	keepSwampAlive(t, rig)
+
+	destroyBulkTargetHook = func(*hydrapb.DestroyBulkTarget) { panic("injected panic in a DestroyBulk worker") }
+	t.Cleanup(func() { destroyBulkTargetHook = nil })
+
+	client := dialGatewayWithSDKRetry(t, rig, recoverServerOptions()...)
+	stream, err := client.DestroyBulk(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&hydrapb.DestroyBulkRequest{Targets: []*hydrapb.DestroyBulkTarget{{
+		IslandID: rig.islandID, SwampName: rig.swampName,
+	}}}))
+	require.NoError(t, stream.CloseSend())
+
+	var last *hydrapb.DestroyBulkResponse
+	for {
+		resp, err := stream.Recv()
+		if err != nil {
+			require.ErrorIs(t, err, io.EOF)
+			break
+		}
+		last = resp
+	}
+	require.NotNil(t, last)
+	require.True(t, last.GetDone())
+	require.Equal(t, int64(1), last.GetFailed())
+	require.Equal(t, int64(0), last.GetDestroyed())
+	require.Contains(t, last.GetLastError(), "internal panic")
+
+	// the server is still up: a following DestroyBulk without the hook works
+	destroyBulkTargetHook = nil
+	stream, err = client.DestroyBulk(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&hydrapb.DestroyBulkRequest{Targets: []*hydrapb.DestroyBulkTarget{{
+		IslandID: rig.islandID, SwampName: rig.swampName,
+	}}}))
+	require.NoError(t, stream.CloseSend())
+	for {
+		resp, err := stream.Recv()
+		if err != nil {
+			require.ErrorIs(t, err, io.EOF)
+			break
+		}
+		last = resp
+	}
+	require.Equal(t, int64(1), last.GetDestroyed())
 }
