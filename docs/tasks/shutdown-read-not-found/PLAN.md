@@ -176,6 +176,31 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
       no hang, no empty swamp file left after an emptying delete.
 - [ ] 6.6 Independent review of the phase 6 diff; full test round; bug doc + release note.
+- [x] 6.14 (stress test finding, pre-existing) A write that waited for a treasure guard while a delete detached the
+      treasure and another write re-created the key wrote into the detached object and was lost (`Uint32SlicePush`
+      racing an emptying `Uint32SliceDelete` plus a second push; repro `TestGateway_Stress_PushRacingEmptyingSliceDelete`).
+      Fix: `swamp.GuardLiveTreasure` takes the guard and checks that `CreateTreasure` still returns the same object,
+      retrying with the live one (bounded, `Aborted` after 1000 attempts). Used by every get-or-create + guard + save
+      path: gateway `Set` and `Uint32SlicePush`, the swamp `Increment*` functions (all ten), `PatchFields`. Checked and
+      not affected: `Uint32SliceDelete` (re-checks since 6b64e3c), `deleteKeyKeepSwamp` (retries), `PatchExpired`
+      (a detached treasure is void, reported KEY_NOT_FOUND, never saved), the shift / `CloneAndDelete*` paths (guarded
+      delete with a beacon check), reads (`Get`, filters, `Uint32SliceSize/IsValueExist`, no save). Tests
+      `TestGateway_{Uint32SlicePush_DetachedTreasureKeepsPush,Set_DetachedTreasureKeepsLastWrite,
+      IncrementInt64_DetachedTreasureKeepsIncrement,PatchTreasures_DetachedTreasureIsPatched}` (deterministic, fail on
+      the old code for both write intervals); the stress repro runs by default.
+- [x] 6.15 (stress test finding, pre-existing) An in-memory swamp lost a write that raced an emptying delete:
+      `DestroyIfEmpty` saw the write and closed instead of destroying, and a close drops in-memory content (repro
+      `TestGateway_Stress_WriteRacingEmptyingDelete/in-memory`). Fix: for an in-memory swamp `DestroyIfEmpty` drains the
+      vigils, and when the swamp is no longer empty it aborts the teardown (`abortTeardownIfWritten`): closing back to
+      0, no closed event, the instance stays in hydra's map; waiters (summon's `WaitForGracefulClose`, `Destroy`, a
+      second `DestroyIfEmpty`) wake through `teardownAborted`. A `Close` that arrives during the teardown
+      (`closeRequested`) prevents the abort. Persisted swamps keep flush-and-close. Tests
+      `hydra.TestAutoDestroy_InMemory{WriteDuringVigilDrainKeepsSwamp,AbortedTeardownThenEmptyIsDestroyed,
+      CloseDuringTeardownIsNotAborted,DestroyDuringAbortedTeardown}`; the stress repro runs by default.
+      Verification of 6.14 + 6.15: the new tests fail on the old code (except the Close guard), pass -count=20 and
+      -race; soak with in-memory swamps and concurrent uint32 ops (5 min, seed 101) clean; seed 202 with -race: no
+      model violation, the only race report is the pre-existing `MarkShuttingDown` reassigning `eventSubscribers` /
+      `infoSubscribers` (`sync.Map{}`) while a summon reads them (hydra.go, not touched here; open).
 
 ## Deviations
 
@@ -197,3 +222,5 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.2: test a write holding a vigil across an idle eviction | Covered by the 6.3 test `TestIdleClose_ExtraReleaseDoesNotHideLiveWriter` | The idle eviction decides only with no active vigil, under the `closeMutex` that `summonSwampForWrite`'s `IsClosing` check also takes, so a correctly counted writer can never hold a vigil across it. The only way across is a hidden vigil (negative count), which 6.3 fixes. |
 | 2026-12-04 | 6.3: every BeginVigil has exactly one CeaseVigil | Ownership model: the swamp never touches the caller's vigil; `DeleteTreasure` and `CloneAndDelete*` no longer destroy an emptied swamp, the caller does it after its release (`DestroyIfEmpty`). A direct swamp user that skips it leaves no file either: the next close of an instance a delete emptied destroys it. Existing swamp/hydra tests that relied on the in-swamp auto-destroy now call `CeaseVigil` + `DestroyIfEmpty` like the gateway | Destroying needs every vigil gone, so it cannot run inside a call whose caller holds a vigil; an idempotent per-call token would need an interface change to pass it into the swamp. The gateway outcome (destroyed when empty, closed with a flush when a write raced in) is unchanged. |
 | 2026-12-04 | 6.3: test that the old code hides a live writer | The extra release is made directly in the test (vigil and swamp level) | Since 1b.2 (`DestroyIfEmpty` waits for the teardown before returning), the handler's second release lands only on a torn-down instance, so through the gateway the negative count could no longer hide a live writer on v3.19.11; before v3.19.11 a second `Destroy` returned at once and the extra release could drop a live writer's vigil. The per-path gateway test fails on the old code for the shift paths (count -1); `Delete` and `Uint32SliceDelete` already released once and pass on the old code too (regression guards). |
+| 2026-12-04 | 6.14: fix the stale-object pattern the same way as `Uint32SliceDelete` | One helper, `swamp.GuardLiveTreasure`, checks with `CreateTreasure` instead of `GetTreasure` | The write paths get-or-create: the live object may be the in-flight one from `CreateTreasure`, which `GetTreasure` does not see. A detached object never passes the check, so `SaveFunction`'s re-add path for detached objects is no longer reached from these paths. |
+| 2026-12-04 | 6.15: abort the teardown of an in-memory swamp a racing write filled again | Abort only for in-memory swamps in `DestroyIfEmpty`; persisted swamps keep the close with a flush. `WaitForGracefulClose` returns nil (not an error) when the swamp is not closing, so a summoner woken by an abort looks the swamp up again and gets the live instance. `Destroy` re-sets `closing` under `closeMutex`, because an abort can reset its lock-free store | The persisted close is correct (the write is flushed and reloaded) and covered by the 1b tests; an abort there would only save a reload and add the new state to the shutdown path. No abort when a `Close` asked for the teardown meanwhile: GracefulStop's `Close` returns at once when another path owns the teardown and relies on it to close the swamp. Idle eviction and `Close` of an in-memory swamp still drop its content, by design. |
