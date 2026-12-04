@@ -504,6 +504,15 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       lock was released) and `TestGateway_HandlerPanic_StreamReachesClientAsError` (`DestroyBulk` on a gateway
       without Zeus: `OutOfRange`). Old code (handlers with `defer handlePanic()`, interceptors present): `An
       error is expected but got nil` and `expected: 0xb actual: 0x2` (the stream ended with io.EOF).
+- [x] 6.35 (pre-existing, found by the 6.34 review) DestroyBulk ran its targets on bare worker goroutines, so a
+      panic there was on no handler stack and stopped the whole server; a panic on the handler goroutine left the
+      eight workers waiting on `workCh` forever. Fix: `destroyBulkTarget` recovers a worker panic, logs the stack
+      and counts the target as failed (`LastError` "internal panic"); the handler closes `workCh` and the progress
+      reporter through `sync.Once` in a defer. Test `TestGateway_DestroyBulk_WorkerPanicIsAFailedTarget` (test hook
+      `destroyBulkTargetHook`, nil in production): on the old code the test binary dies with the injected panic.
+      Also: `server.TestStop_RightAfterStart_ReleasesPort` was flaky under parallel load (it picked an ephemeral
+      port that an outgoing connection could take between Stop and the re-bind check); it now picks a port below
+      the ephemeral range. 20 runs in a row green.
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,

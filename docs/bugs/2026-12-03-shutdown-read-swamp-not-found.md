@@ -269,6 +269,9 @@ data as empty while the server was stopping.
   expiration time or a delete that ran while the first read built an index could leave the descending
   index with only that key (reads in descending expiration-time order returned one key), or keep a
   deleted key in it. Both now wait for the build. Stored data was never affected.
+- **A panic in a `DestroyBulk` worker stopped the server (pre-existing, since `2.0.7` to `v3.19.11`):**
+  the targets ran on worker goroutines without a recover. Such a panic is now counted as a failed
+  target and the server keeps serving.
 
 ## What users should do
 
