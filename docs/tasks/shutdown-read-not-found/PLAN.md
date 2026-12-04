@@ -171,6 +171,33 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 - [x] 6.4 Go SDK: `Uint32SliceIsValueExist` maps `InvalidArgument` (missing key) like `Uint32SliceSize` does;
       audit every SDK call's status-code switch for the same gaps (Unavailable/Internal/FailedPrecondition/
       InvalidArgument) and fix them. Tests.
+- [x] 6.7 (review of 6.1, F1) V1 `Load` treated every `fs.ErrNotExist` as "missing folder = empty swamp", but
+      `GetAllFileContents` wraps a per-file open error the same way: a dangling symlink or a chunk removed
+      between `ReadDir` and `Open` loaded the swamp empty and a destroy deleted every chunk. Only a missing
+      folder now returns the new `filesystem.ErrFolderNotExist`; any per-file error is fatal. Tests
+      `TestLoadFailure_V1_DanglingChunkLink` (fails on the old code), `TestLoad_V1_MissingFolderIsEmpty` (guard).
+- [x] 6.8 (F2) Go SDK `ProfileSaveBatch`: the server `Delete` fails the whole RPC on the first swamp it cannot
+      open (after deleting the earlier swamps' keys), and the SDK then returned a top-level error and skipped
+      the Set of every swamp on every server. A failed grouped delete is now retried swamp by swamp; only the
+      swamps whose delete still fails get the error through the iterator and skip their Set. `ProfileSave`
+      (single swamp) already returns the delete error and skips the Set. Tests
+      `TestProfileSaveBatch_OneBadSwampDoesNotBlockTheOthers` (one server and one server per swamp, fails on
+      the old code), `TestProfileSaveBatch_DeleteStepMissingSwampStillSaves` (guard);
+      `TestProfileSaveBatch_DeleteStepInternalIsAnError` adapted (the error now arrives through the iterator).
+- [x] 6.9 (F3) V2 crash leftovers that were refused forever now load as an empty swamp: (i) a block header that
+      reached the disk with its body zero-filled (power loss, XFS/ext4 writeback), only when every byte after
+      the header is zero; (ii) a fresh V3 file cut inside its swamp name (`v2.IsCutSwampNameLeftover`), which
+      `ensureWriter` removes and recreates instead of appending after the cut name. Tests
+      `TestLoadFailure_V2_ZeroBodyBlock`, `TestLoadFailure_V2_CutSwampNameOfNewFile` (recoverable cases fail on
+      the old code; partly zero body and another swamp's name stay fatal).
+- [x] 6.10 (F5) A complete block that fails its checksum (bit rot) is fatal also when live entries remain;
+      `repairDamagedFileLocked` runs only when every skipped region and the tail are torn writes
+      (`v2.IsTornWrite`, one rule set for 6.9 and the old tail rules). Operator-only `v2.SalvageFile(path,
+      maxBlockSize)`: backup next to the file, rewrite from the valid blocks, report of the dropped regions
+      (declared entry count, keys and operations when the block still decodes); not wired anywhere. Tests
+      `TestLoadFailure_V2_BitRotWithLiveEntries` (first, middle, last block fail on the old code; a zero region
+      in the middle stays recoverable), `TestSalvageFile_*`. No existing test asserted a silent repair of bit
+      rot: the `TestRecovery_*` files use orphan headers and cut blocks, which stay torn writes.
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -197,3 +224,8 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.2: test a write holding a vigil across an idle eviction | Covered by the 6.3 test `TestIdleClose_ExtraReleaseDoesNotHideLiveWriter` | The idle eviction decides only with no active vigil, under the `closeMutex` that `summonSwampForWrite`'s `IsClosing` check also takes, so a correctly counted writer can never hold a vigil across it. The only way across is a hidden vigil (negative count), which 6.3 fixes. |
 | 2026-12-04 | 6.3: every BeginVigil has exactly one CeaseVigil | Ownership model: the swamp never touches the caller's vigil; `DeleteTreasure` and `CloneAndDelete*` no longer destroy an emptied swamp, the caller does it after its release (`DestroyIfEmpty`). A direct swamp user that skips it leaves no file either: the next close of an instance a delete emptied destroys it. Existing swamp/hydra tests that relied on the in-swamp auto-destroy now call `CeaseVigil` + `DestroyIfEmpty` like the gateway | Destroying needs every vigil gone, so it cannot run inside a call whose caller holds a vigil; an idempotent per-call token would need an interface change to pass it into the swamp. The gateway outcome (destroyed when empty, closed with a flush when a write raced in) is unchanged. |
 | 2026-12-04 | 6.3: test that the old code hides a live writer | The extra release is made directly in the test (vigil and swamp level) | Since 1b.2 (`DestroyIfEmpty` waits for the teardown before returning), the handler's second release lands only on a torn-down instance, so through the gateway the negative count could no longer hide a live writer on v3.19.11; before v3.19.11 a second `Destroy` returned at once and the extra release could drop a live writer's vigil. The per-path gateway test fails on the old code for the shift paths (count -1); `Delete` and `Uint32SliceDelete` already released once and pass on the old code too (regression guards). |
+| 2026-12-04 | 6.8: let the server `Delete` answer per swamp instead of aborting | SDK-only: grouped delete, and on its failure one retry per swamp of that group; the server still aborts on the first swamp it cannot open | `DeleteResponse.SwampDeleteResponse.ErrorCode` only has `SwampDoesNotExist`; reporting a load failure per swamp needs a new enum value (a proto change), and answering it as "does not exist" would make the SDK save over a refused swamp. A repeated delete of the same keys is harmless; when the context is gone, the group's swamps are reported failed without retries. |
+| 2026-12-04 | 6.9 (i): a zero-filled body of the first block is a torn write | The same rule for any block at the tail and for any damaged region in the middle | It is the same crash shape wherever the append happened; with 6.10 a last block cut this way would otherwise lock a swamp that still has live data. |
+| 2026-12-04 | 6.9 (ii): a file cut inside its V3 swamp name is recoverable | Only when the header records no block and no entry (as `createNewFile` writes it), the name length matches the expected name, and the name bytes present are zero or a prefix of it | A file that was closed with blocks and then truncated into its name is not that crash and stays fatal (`fatal: cut inside the swamp name` unchanged). |
+| 2026-12-04 | 6.10: only a torn tail may still be repaired | Damaged regions in the middle are classified with the same torn-write rules (`DamagedRegion` in `RecoveryStats`); a torn region in the middle is still skipped and the file rewritten | A crash mid-append followed by later sessions appending leaves exactly that (the shape the v3.19.9 resync was built for); refusing it would lock swamps whose dropped bytes never held stored data. A complete block with a bad checksum, in the middle or at the tail, is fatal. |
+| 2026-12-04 | 6.10: `SalvageFile` in the chronicler v2 package | `v2.SalvageFile(path, maxBlockSize)` in `chronicler/v2` (the storage-format package) | It needs only the reader, the region rules and `CompactFromIndex`, no chronicler state; a hydraidectl command can call it without a chronicler. |

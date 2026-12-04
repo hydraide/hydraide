@@ -105,8 +105,8 @@ data as empty while the server was stopping.
   The summon now fails (`codes.Internal`, Go SDK `ErrCodeInternalDatabaseError`), the swamp is not
   kept in memory, and nothing writes to, compacts or deletes the file; every later call tries the
   load again, so a transient error heals by itself. The server logs `swamp files cannot be loaded`
-  with the swamp name and path. Torn writes after a crash are still recovered as before; only damage
-  that would leave the swamp empty and is not a torn last write is refused. An explicit `Destroy` of
+  with the swamp name and path. Torn writes after a crash are still recovered; damage of stored data is
+  refused (see the bit rot entry below). An explicit `Destroy` of
   such a swamp also fails; remove or restore the file by hand.
 - **A write could be lost when a swamp closed under it (pre-existing, at least since `v2.1.1` to
   `v3.19.11`):** a close only waited for the running calls when a delete had emptied the swamp. Any
@@ -126,6 +126,26 @@ data as empty while the server was stopping.
   reached an instance that was already torn down. Each call now releases its mark exactly once (the
   handler destroys the emptied swamp after its release), and the count never goes below zero; a
   release without a matching start is logged with a stack trace.
+
+- **A V1 swamp with a dangling link or a chunk removed during the load came up empty (in the
+  `v3.19.12` load fix above, unreleased):** the per-file open error looked like a missing swamp
+  folder. Only a missing folder is an empty swamp now; any per-file error refuses the swamp.
+- **A damaged stored block was dropped silently (pre-existing, `v3.19.9` to `v3.19.11`):** when a
+  complete block failed its checksum (bit rot) and other blocks still held live keys, the load
+  skipped that block and rewrote the file without it, so older values or deleted keys could come
+  back. Such a swamp is now refused like an unreadable one. Only bytes that a crash during a write
+  leaves behind (zeros, a cut block, a block header whose body never reached the disk) are still
+  dropped. An operator can recover a refused swamp deliberately with `v2.SalvageFile`, which keeps
+  a backup and lists what it dropped; nothing runs it automatically.
+- **Two crash leftovers locked a swamp for good (in the `v3.19.12` load fix above, unreleased):** a
+  first block whose header reached the disk with a zero-filled body (power loss on XFS/ext4), and a
+  new file cut between its header and its swamp name. Both hold no data and now load as an empty
+  swamp; the cut-name file is recreated on the first write.
+- **Go SDK `ProfileSaveBatch`: one swamp the server could not open stopped the whole batch
+  (pre-existing, since the SDK `v3.0.0` `ProfileSaveBatch`):** the server's delete step stops at the
+  first such swamp after deleting the stale fields of the earlier ones, and the SDK then returned an
+  error and saved none of the profiles. The failing swamp is now reported through the iterator and
+  not saved; every other swamp is cleaned up and saved. Needs the SDK patch release.
 
 ## What users should do
 
