@@ -129,17 +129,6 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 - Vigil count can go negative (auto-destroy paths release twice): fixed in 6.3. Still open: `SaveFunction`
   releases the caller's guard on zero write interval swamps.
 - SDK: `Uint32SliceIsValueExist` maps a missing key (InvalidArgument) to `ErrCodeUnknown`.
-- (6.19 side finding, pre-existing) A value index over a swamp that holds a treasure whose content is not of the
-  index type (void, e.g. a zero dropped by a pre-6.16 record, or another type) is not ordered: the int64 sort
-  refuses the whole index, so `buildBeacon` never publishes it, re-pushes every treasure on each read
-  (`PushManyFromMap` appends, the ordered slice grows) and the read returns the unsorted slice (probe: values
-  50, 10 and one void read back as `void, 50, 10` three times); the other comparators return false for such a
-  treasure, which is not a strict weak order, so the whole order can break (float64 probe: `5, 30, void, 10, 20,
-  40, 50`). Fix direction: one rule for a non-matching value (e.g. sort it first/last) in every value comparator,
-  and reset the beacon before a retried build.
-- (6.19 side finding, pre-existing) `SetContentVoid` on a treasure that already holds a value only marks the
-  content changed; the value stays (`Void != false` guard). `SaveFunction`'s `ExpirationTime` re-file runs
-  outside `beaconBuildMu` (same race class as `addTreasureToBeacons` before the lock).
 
 ## Phase 3: verification
 
@@ -299,6 +288,48 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       ShiftMatchingByEveryValueType}` (every value type, each compared with a fresh build),
       `TestTimeBeacons_ModifiedTimesAreRefiled`; all fail on the old code except the int64 cases of the zero and
       shift tests (regression guards).
+- [x] 6.20 (6.19 side finding, pre-existing, since `2.0.7`) A value index over treasures whose content is not the
+      index type (void, e.g. a zero lost by a record written before 6.16, or another type) had no order: the
+      int64 sort refused the whole index, so `buildBeacon` never published it, every read pushed all treasures
+      again (`PushManyFromMap` appends: the ordered slice grew by the swamp size per read, a memory leak) and
+      returned them unsorted; the other comparators returned false both ways for such a treasure, not a strict
+      weak ordering, so the whole order could break. Fix: one generic comparator `beacon.sortByValue` behind
+      all 22 `SortByValue*` methods. Rule: a treasure whose content is not of the index type is smaller than
+      every value of the type (first ascending, last descending, so DESC is ASC reversed); values are read once
+      per sort, `cmp.Less` (a float NaN sorts first, also a strict weak ordering), stable sort. The value sort
+      can no longer fail; `buildBeacon` also resets an unpublished beacon before it pushes (a retried build
+      can never double-push). Why "smallest": the non-matching treasures that exist in production are lost
+      zeros, and the SDK reads a void value as the zero value of the model field, so for unsigned and string
+      indexes the key sits where the client's own value (0, "") sits; DESC reads (top N) get real values
+      first; the filters and the matching shift evaluate each treasure with its predicate, so the position
+      only changes which keys a page shows, never what a filter matches. Test
+      `TestValueBeacon_NonMatchingValuesHaveOneOrder` (every value type, void + other type, ASC/DESC, three
+      reads with the ordered length asserted, inserts and type changes after the build, compared with a fresh
+      build); fails on the old code for every type (int64: `read 0 desc: ordered beacon holds 14 rows, want 7`).
+- [x] 6.21 (6.19 side finding, pre-existing, since `2.0.7`) `SetContentVoid` on a treasure that held a value
+      only marked the content changed; the value stayed in memory and was written back to disk. Callers:
+      only the gateway `keyValuesToTreasure` (nil pair, `VoidVal`, and the default branch of a pair without
+      any value). The SDK sends `VoidVal=true` alone for an empty `omitempty` value field of a catalog model
+      (`convertCatalogModelToKeyValuePair`), and `VoidVal=true` plus the typed zero (e.g. `StringVal=&""`)
+      without `omitempty`; the gateway checks the typed fields first, so the second form keeps the typed zero
+      (6.16). Profiles skip empty `omitempty` fields (no write); patches never write void. Semantics: a void
+      write replaces the whole content like every other `SetContent*` (`Content{Void: true}`); the type change
+      flag stays unset as for the other setters, so `SaveFunction` takes the content-changed re-file and the
+      value index files the key with the non-matching ones (6.20). Tests
+      `TestGateway_VoidWriteClearsTheHeldValue` (in memory and after reload, both write intervals, plus the
+      typed-zero form) and `TestValueBeacon_VoidWriteIsRefiled`; both fail on the old code.
+- [x] 6.22 (6.19 side finding, pre-existing since `v3.13.0`) `SaveFunction`'s `ExpirationTime` re-file ran
+      outside `beaconBuildMu`. Between the ASC and DESC halves of a build its `Add` into the unbuilt DESC half
+      marked it initialized with one row; the build skipped it and every descending read by expiration time
+      returned that one treasure. Fix: `refileExpirationTime` under `beaconBuildMu`. Same class, also fixed:
+      `deleteTreasureFromBeacons` (every delete) skipped the unbuilt DESC half, whose build then filed the
+      deleted key from its earlier snapshot (stale row in the index). Lock order: every holder of
+      `beaconBuildMu` (`buildBeacon`, `addTreasureToBeacons`, `refileChangedSortKeys`, now these two) only
+      waits for the per-beacon mutexes, `beaconKey`'s mutex and treasure read locks, which no caller holds
+      across these calls; none of them calls another holder (the content type branch calls delete and add one
+      after the other). Deterministic tests `TestExpirationBeacon_RefileWaitsForABuild` and
+      `TestBeacons_DeleteWaitsForABuild` (the test replays the build under the lock and runs the write between
+      the halves); old code: `desc: got [b], want [b d c a]` and `desc: got [a d b c], want [a d b]`.
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -385,3 +416,5 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.17: suspects were the zero-interval try-lock skipping a flush, `SaveFunction` releasing the guard, writes landing during the close drain, the refused file pointer callback, summoners reloading early | The cause was concurrent flushes writing in the wrong order; the flushes now wait for each other instead of skipping | The "try-lock" never skipped anything (it returned only from its closure); skipping would also break the zero-interval promise that `Save` returns with its value on disk. The file pointer callback error stays allow-listed: chronicler v2 sets the file name under the guard before the callback, so nothing depends on it. |
 | 2026-12-04 | 6.18: likely a destroyed instance's folder cleanup running after the next instance's `MkdirAll` | The destroy belonged to a second live instance of the same swamp, created by a broken summon gate; fixed in hydra's summon, plus `ensureWriter` recreating the folder | Destroy and the map removal were already ordered for one instance; only a second, parallel instance could remove the folder under a live one. A writer that cannot write logs loudly instead of retrying (reasons in 6.18). |
 | 2026-12-04 | 6.19: incremental value maintenance uses the build's comparator | Also re-files a value / `ModifiedAt` / `CreatedAt` change of an existing key, re-sorts the shared value pair when a read asks for another value type, and lets `GetBeacon` serve every value type | With the comparator alone the index still went out of order on every update (int64 too), and the recorded type would have kept a stale order for a second value type. Cost: a value update on a swamp whose value index is built now sorts that index (as inserts always did). A treasure whose content is not of the index type (void, other type) sorts the same in both paths, as before: the int64 sort refuses the whole index, the other comparators treat it as equal to every value (not changed, see "Open for a later release"). |
+| 2026-12-04 | 6.20: one rule for a non-matching value in every value comparator | Plus the 22 hand-written comparators replaced by one generic `sortByValue` (values read once per sort, stable, `cmp.Less`) | The old comparators differed (int64 refused, the others returned false both ways); one function is the only way they cannot drift again. Side effects: a float NaN now sorts first instead of breaking the order, and equal values keep their positions across incremental re-sorts. |
+| 2026-12-04 | 6.22: put the expiration re-file under `beaconBuildMu` | Also `deleteTreasureFromBeacons` | Same race class, found while checking the lock discipline: a delete between the build halves left the deleted key in the DESC half. Shift paths remove through the beacon itself and were not changed. |

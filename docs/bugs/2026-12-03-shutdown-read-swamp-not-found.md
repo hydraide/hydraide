@@ -227,6 +227,25 @@ data as empty while the server was stopping.
   int32 or float32 value index failed with "beacon not available". Stored data was never affected;
   only the order (and, for the shift, which keys it took) was wrong. The upkeep now sorts with the
   index's own type, re-sorts changed keys, and the shift works with every value type.
+- **A value index over keys without a value of its type had no order, and the int64 index grew on
+  every read (pre-existing, since `2.0.7` to `v3.19.11`):** a key whose value is empty (void: for
+  example a zero that an older server lost, see the zero-value fix above, or a write with an empty
+  value) or of another type broke the value order. On an int64 index the order was never built: every
+  read returned the keys unsorted and added the whole swamp to the index again, so the server's memory
+  grew with every read until the swamp closed. On every other value type such keys could scramble the
+  whole order. Such keys now sort before every value in ascending order and after every value in
+  descending order (where a lost 0 or "" of an unsigned or string value would be), and the index no
+  longer grows.
+- **A write with an empty value kept the old value (pre-existing, since `2.0.7` to `v3.19.11`):** a
+  catalog `Save` whose value field is empty and tagged `omitempty` sends an empty (void) value; over a
+  key that held a value, the server kept the old value, in memory and on disk, and reads returned it.
+  The key is now empty after such a write. A value field without `omitempty` was not affected (the SDK
+  sends its typed zero).
+- **Expiration-time and delete upkeep could corrupt the index being built (pre-existing; the
+  expiration case since `v3.13.0`, the delete case since `2.0.7`, to `v3.19.11`):** a change of a key's
+  expiration time or a delete that ran while the first read built an index could leave the descending
+  index with only that key (reads in descending expiration-time order returned one key), or keep a
+  deleted key in it. Both now wait for the build. Stored data was never affected.
 
 ## What users should do
 
