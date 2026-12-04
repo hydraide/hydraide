@@ -1830,15 +1830,13 @@ func (t *treasure) SetContentVoid(guardID guard.ID) {
 		return
 	}
 
+	// A void write replaces the whole content, like every other SetContent*:
+	// a treasure that held a value must not keep it. (It used to only mark the
+	// content changed: the old value stayed in memory and was written back to
+	// disk, so a write that cleared the value read back the old one.)
 	t.contentChanged = true
-	if t.treasure.Content == nil {
-		t.treasure.Content = &Content{
-			Void: true,
-		}
-	}
-
-	if t.treasure.Content.Void != false {
-		t.treasure.Content.Void = true
+	t.treasure.Content = &Content{
+		Void: true,
 	}
 
 }
