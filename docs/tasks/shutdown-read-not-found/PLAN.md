@@ -2,7 +2,7 @@
 
 **Started:** 2026-12-03
 **Finished:** —
-**Status:** In progress (phases 0-3 done on branch `fix/swamp-exist-error-not-not-found`, not pushed; 2.5 and phases 4-5 wait for Péter)
+**Status:** Released as server v3.19.11 (2026-12-04). Phase 5 (live fleet upgrade on hydra) waits: Péter, weekend only.
 **Approved by Péter (2026-12-03):** fix everything below and ship it in one server release.
 Push, tag/release and the live fleet upgrade each still need Péter's explicit yes at that step.
 
@@ -132,8 +132,8 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; P�
 
 ## Phase 4: merge + release (Péter's yes per step)
 
-- [ ] 4.1 Ask Péter: merge the branch into `main` and push `main` to `origin`.
-- [ ] 4.2 Ask Péter: cut **server v3.19.11** (patch) with the `hydraide-release` skill (tag `server/v3.19.11`,
+- [x] 4.1 Ask Péter: merge the branch into `main` and push `main` to `origin`.
+- [x] 4.2 Ask Péter: cut **server v3.19.11** (patch) with the `hydraide-release` skill (tag `server/v3.19.11`,
       CI `cd_server.yaml`, release note in his voice). hydraidectl and SDK: no release.
 
 ## Phase 5: live upgrade on hydra (Péter's yes, quiet time)
