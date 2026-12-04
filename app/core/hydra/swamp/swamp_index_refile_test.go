@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hydraide/hydraide/app/core/hydra/swamp/beacon"
 	"github.com/hydraide/hydraide/app/core/hydra/swamp/treasure"
+	"github.com/hydraide/hydraide/app/core/hydra/swamp/treasure/guard"
+	"github.com/stretchr/testify/require"
 )
 
 // countIndexReorders counts full index re-sorts and refile moves until the
@@ -408,4 +411,117 @@ func BenchmarkSaveUnchangedSortKey(b *testing.B) {
 		_ = tr.Save(g)
 		tr.ReleaseTreasureGuard(g)
 	}
+}
+
+// countingTreasure counts the reads of its int64 content.
+type countingTreasure struct {
+	treasure.Treasure
+	reads *atomic.Int64
+}
+
+func (c countingTreasure) GetContentInt64() (int64, error) {
+	c.reads.Add(1)
+	return c.Treasure.GetContentInt64()
+}
+
+// TestInsertIntoIndex_ReadsEachSortKeyOnce (6.29): an insert sorts each built
+// half whole (beacon.AddAndSort). It sorted with a comparator that read the
+// live treasures, two content reads (two treasure locks) per comparison,
+// while a writer may change an entry's content in place under only its
+// treasure guard; a value that changes between comparisons makes the
+// comparator inconsistent and the sort can misplace other entries. The sort
+// now reads each entry's value once and sorts that snapshot, as sortByValue
+// does: one read per entry and half.
+func TestInsertIntoIndex_ReadsEachSortKeyOnce(t *testing.T) {
+	var reads atomic.Int64
+	newEntry := func(key string, v int64) treasure.Treasure {
+		tr := treasure.New(nil)
+		g := tr.StartTreasureGuard(true, guard.BodyAuthID)
+		tr.BodySetKey(g, key)
+		tr.SetContentInt64(g, v)
+		tr.ReleaseTreasureGuard(g)
+		return countingTreasure{Treasure: tr, reads: &reads}
+	}
+	const n = 200
+	entries := map[string]treasure.Treasure{}
+	for i := 0; i < n; i++ {
+		key := fmt.Sprintf("k%03d", i)
+		entries[key] = newEntry(key, int64((i*37)%n))
+	}
+	asc, desc := beacon.New(), beacon.New()
+	for _, half := range indexHalves(asc, desc) {
+		half.b.SetIsOrdered(true)
+		half.b.PushManyFromMap(entries)
+		require.NoError(t, sortBeaconBy(half.b, BeaconTypeValueInt64, half.order))
+		half.b.SetInitialized(true)
+	}
+
+	reads.Store(0)
+	insertIntoIndex(asc, desc, BeaconTypeValueInt64, newEntry("new", n/2))
+	if got, want := reads.Load(), int64(2*(n+1)); got != want {
+		t.Fatalf("the insert read the sort values %d times, want %d (each entry once per half)", got, want)
+	}
+	for _, half := range indexHalves(asc, desc) {
+		var got []int64
+		half.b.Iterate(func(tr treasure.Treasure) bool {
+			v, err := tr.GetContentInt64()
+			require.NoError(t, err)
+			got = append(got, v)
+			return true
+		}, beacon.IterationTypeOrdered)
+		require.Len(t, got, n+1)
+		want := slices.Clone(got)
+		slices.Sort(want)
+		if half.order == IndexOrderDesc {
+			slices.Reverse(want)
+		}
+		require.Equal(t, want, got, "order %v", half.order)
+	}
+}
+
+// TestIndexRefile_ContentTypeChangeRefilesOnce (6.30): a ResetContent* setter
+// sets the content type change flag, which nothing cleared, so every later
+// save of that treasure deleted it from every index and added it back with a
+// full sort of each built index. Only the save after the change re-files it.
+func TestIndexRefile_ContentTypeChangeRefilesOnce(t *testing.T) {
+	sw := newBeaconOrderTestSwamp(t, "type-change")
+	base := time.Now().Add(-time.Hour)
+	values := map[string]int{}
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("k%02d", i)
+		values[key] = (i * 3) % 10
+		saveInt64(t, sw, key, int64(values[key]), base)
+	}
+	_ = beaconKeys(t, sw, BeaconTypeValueInt64, IndexOrderAsc)
+	_ = beaconKeys(t, sw, BeaconTypeValueInt64, IndexOrderDesc)
+
+	saveString := func(v string) {
+		tr, g, err := GuardLiveTreasure(sw, "k04")
+		require.NoError(t, err)
+		tr.ResetContentInt64(g)
+		tr.SetContentString(g, v)
+		tr.SetModifiedAt(g, base)
+		_ = tr.Save(g)
+		tr.ReleaseTreasureGuard(g)
+	}
+
+	reorders := countIndexReorders(t)
+	saveString("now a string")
+	if reorders.Load() == 0 {
+		t.Fatalf("the save after the type change did not re-file the treasure")
+	}
+	reorders.Store(0)
+	for i := 0; i < 5; i++ {
+		saveString("now a string")
+	}
+	if n := reorders.Load(); n != 0 {
+		t.Fatalf("saves after the type change was filed re-sorted the indexes %d times, want 0", n)
+	}
+
+	// the int64 index holds the string treasure first ascending, last descending
+	delete(values, "k04")
+	asc := beaconKeys(t, sw, BeaconTypeValueInt64, IndexOrderAsc)
+	desc := beaconKeys(t, sw, BeaconTypeValueInt64, IndexOrderDesc)
+	assertOrder(t, "asc", asc, append([]string{"k04"}, expectedOrder(values, IndexOrderAsc)...))
+	assertOrder(t, "desc", desc, append(expectedOrder(values, IndexOrderDesc), "k04"))
 }

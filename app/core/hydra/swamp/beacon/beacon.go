@@ -122,8 +122,10 @@ type Beacon interface {
 	// entry is still in order by compare (see sorted.go).
 	InOrder(d treasure.Treasure, compare Compare) (filed bool, inOrder bool)
 
-	// AddAndSort adds d and sorts by compare in one locked step (see sorted.go).
-	AddAndSort(d treasure.Treasure, compare Compare)
+	// AddAndSort adds d and sorts with sortSlice in one locked step (see sorted.go).
+	AddAndSort(d treasure.Treasure, sortSlice SortFunc)
+	// SortWith sorts the ordered slice with sortSlice under the write lock (see sorted.go).
+	SortWith(sortSlice SortFunc)
 
 	// Get retrieves a treasure object from the beacon's internal data structures based on
 	// a provided unique key. The function ensures thread-safety by acquiring a read transaction
@@ -1789,38 +1791,7 @@ func sortByValue[T cmp.Ordered](b *beacon, get func(treasure.Treasure) (T, error
 		return errors.New("the beacon is not ordered")
 	}
 
-	type item struct {
-		value   T
-		isValue bool
-		t       treasure.Treasure
-	}
-	items := make([]item, len(b.treasuresByOrder))
-	for i, t := range b.treasuresByOrder {
-		v, err := get(t)
-		items[i] = item{value: v, isValue: err == nil, t: t}
-	}
-
-	sort.SliceStable(items, func(i, j int) bool {
-		a, c := items[i], items[j]
-		if a.isValue != c.isValue {
-			// a non-matching treasure is the smallest value
-			if desc {
-				return a.isValue
-			}
-			return c.isValue
-		}
-		if !a.isValue {
-			return false
-		}
-		if desc {
-			return cmp.Less(c.value, a.value)
-		}
-		return cmp.Less(a.value, c.value)
-	})
-
-	for i, it := range items {
-		b.treasuresByOrder[i] = it.t
-	}
+	SnapshotSortValue(get, desc)(b.treasuresByOrder)
 	return nil
 }
 

@@ -760,6 +760,11 @@ type Treasure interface {
 	IsContentChanged() bool
 
 	IsContentTypeChanged() bool
+	// ClearContentTypeChanged clears the content type change flag that the
+	// ResetContent* setters set. The swamp's save calls it once it has
+	// re-filed the treasure in every index, so only the save after the change
+	// pays that full re-file.
+	ClearContentTypeChanged(guardID guard.ID)
 	IsExpirationTimeChanged() bool
 	IsCreatedAtChanged() bool
 	IsCreatedByChanged() bool
@@ -2460,6 +2465,13 @@ func (t *treasure) IsContentTypeChanged() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.contentTypeChanged
+}
+
+func (t *treasure) ClearContentTypeChanged(guardID guard.ID) {
+	_ = t.Guard.CanExecute(guardID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.contentTypeChanged = false
 }
 
 func (t *treasure) Uint32SliceGetAll() ([]uint32, error) {

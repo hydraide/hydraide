@@ -121,12 +121,87 @@ func (b *beacon) inOrderAt(i int, compare Compare) bool {
 	return true
 }
 
+// SortFunc sorts an ordered slice in place in one index order. The sorts
+// made by SnapshotSort and SnapshotSortValue read each entry's sort key once
+// (one treasure lock each) and sort that snapshot, stable. A comparator that
+// reads the live treasures (two locks per comparison) is not used for a whole
+// slice: a writer may change an entry's content in place under only its
+// treasure guard while the sort runs, and a key that changes between
+// comparisons makes the comparator inconsistent, so the sort can misplace
+// entries whose keys did not change. With a snapshot the slice is ordered by
+// the keys as read; an entry changed during the sort is re-filed by its own
+// save.
+type SortFunc func(ordered []treasure.Treasure)
+
+// SnapshotSort sorts by the key get returns, the order CompareKey,
+// CompareCreatedAt, CompareModifiedAt and CompareExpirationTime check with.
+func SnapshotSort[T cmp.Ordered](get func(treasure.Treasure) T, desc bool) SortFunc {
+	return func(ordered []treasure.Treasure) {
+		type item struct {
+			key T
+			t   treasure.Treasure
+		}
+		items := make([]item, len(ordered))
+		for i, t := range ordered {
+			items[i] = item{key: get(t), t: t}
+		}
+		slices.SortStableFunc(items, func(a, b item) int {
+			if desc {
+				return cmp.Compare(b.key, a.key)
+			}
+			return cmp.Compare(a.key, b.key)
+		})
+		for i, it := range items {
+			ordered[i] = it.t
+		}
+	}
+}
+
+// SnapshotSortValue sorts by the content value get returns, with the rules of
+// CompareValue: a treasure whose content is not of the type is smaller than
+// every value and ties with every other such treasure; cmp.Compare puts a
+// float NaN before every other value.
+func SnapshotSortValue[T cmp.Ordered](get func(treasure.Treasure) (T, error), desc bool) SortFunc {
+	return func(ordered []treasure.Treasure) {
+		type item struct {
+			value   T
+			isValue bool
+			t       treasure.Treasure
+		}
+		items := make([]item, len(ordered))
+		for i, t := range ordered {
+			v, err := get(t)
+			items[i] = item{value: v, isValue: err == nil, t: t}
+		}
+		asc := func(a, b item) int {
+			switch {
+			case !a.isValue && !b.isValue:
+				return 0
+			case !a.isValue:
+				return -1
+			case !b.isValue:
+				return 1
+			}
+			return cmp.Compare(a.value, b.value)
+		}
+		slices.SortStableFunc(items, func(a, b item) int {
+			if desc {
+				return asc(b, a)
+			}
+			return asc(a, b)
+		})
+		for i, it := range items {
+			ordered[i] = it.t
+		}
+	}
+}
+
 // AddAndSort adds d (a key already in the beacon keeps its object, like Add)
-// and sorts the ordered slice by compare, stable, under one write lock. With
-// Add followed by a separate sort a concurrent reader could get the entry
+// and sorts the ordered slice with sortSlice, under one write lock. With Add
+// followed by a separate sort a concurrent reader could get the entry
 // appended at the end, out of order. Unlike Add it does not mark the beacon
 // initialized.
-func (b *beacon) AddAndSort(d treasure.Treasure, compare Compare) {
+func (b *beacon) AddAndSort(d treasure.Treasure, sortSlice SortFunc) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key := d.GetKey()
@@ -137,6 +212,16 @@ func (b *beacon) AddAndSort(d treasure.Treasure, compare Compare) {
 		}
 	}
 	if b.isOrdered {
-		slices.SortStableFunc(b.treasuresByOrder, compare)
+		sortSlice(b.treasuresByOrder)
+	}
+}
+
+// SortWith sorts the ordered slice with sortSlice under the write lock; a
+// beacon that keeps no order is left alone.
+func (b *beacon) SortWith(sortSlice SortFunc) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.isOrdered {
+		sortSlice(b.treasuresByOrder)
 	}
 }
