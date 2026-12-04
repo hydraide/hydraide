@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,8 +65,6 @@ func (g Gateway) Heartbeat(_ context.Context, in *hydrapb.HeartbeatRequest) (*hy
 
 func (g Gateway) Lock(ctx context.Context, in *hydrapb.LockRequest) (*hydrapb.LockResponse, error) {
 
-	defer handlePanic()
-
 	// try to summon the swamp
 	lockerInterface := g.ZeusInterface.GetHydra().GetLocker()
 
@@ -113,8 +110,6 @@ func (g Gateway) Lock(ctx context.Context, in *hydrapb.LockRequest) (*hydrapb.Lo
 
 func (g Gateway) Unlock(_ context.Context, in *hydrapb.UnlockRequest) (*hydrapb.UnlockResponse, error) {
 
-	defer handlePanic()
-
 	// wha it the lock key is empty
 	if in.GetKey() == "" {
 		// return with grpc error message
@@ -142,8 +137,6 @@ func (g Gateway) RegisterSwamp(_ context.Context, in *hydrapb.RegisterSwampReque
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampPattern == "" {
 		// return with grpc error message
@@ -188,8 +181,6 @@ func (g Gateway) DeRegisterSwamp(_ context.Context, in *hydrapb.DeRegisterSwampR
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	if in.SwampPattern == "" {
 		// return with grpc error message
 		return nil, status.Error(codes.InvalidArgument, "SwampPattern cannot be empty")
@@ -208,8 +199,6 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	// validate all the requests
 	for _, swampRequest := range in.GetSwamps() {
@@ -381,8 +370,6 @@ func (g Gateway) Get(ctx context.Context, in *hydrapb.GetRequest) (*hydrapb.GetR
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	// validate all the requests
 	// For single swamp requests, we validate existence upfront (fail-fast)
 	// For batch requests (multiple swamps), we handle existence per-swamp in the response
@@ -493,8 +480,6 @@ func (g Gateway) GetAll(ctx context.Context, in *hydrapb.GetAllRequest) (*hydrap
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	// check if the swamp name is valid and exist or not
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
 	if err != nil {
@@ -533,8 +518,6 @@ func (g Gateway) GetByIndex(ctx context.Context, in *hydrapb.GetByIndexRequest) 
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
 	if err != nil {
@@ -600,8 +583,6 @@ func (g Gateway) GetByKeys(ctx context.Context, in *hydrapb.GetByKeysRequest) (*
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	// Validate the swamp name
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
@@ -685,7 +666,6 @@ func (g Gateway) GetByKeys(ctx context.Context, in *hydrapb.GetByKeysRequest) (*
 func (g Gateway) GetByIndexStream(in *hydrapb.GetByIndexStreamRequest, stream hydrapb.HydraideService_GetByIndexStreamServer) error {
 
 	// Do NOT use LockSystem for streaming RPCs (same pattern as SubscribeToEvents).
-	defer handlePanic()
 
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
 	if err != nil {
@@ -808,8 +788,6 @@ func (g Gateway) GetByIndexStream(in *hydrapb.GetByIndexStreamRequest, stream hy
 // streaming each matching Treasure with its source swamp name.
 func (g Gateway) GetByIndexStreamFromMany(in *hydrapb.GetByIndexStreamFromManyRequest, stream hydrapb.HydraideService_GetByIndexStreamFromManyServer) error {
 
-	defer handlePanic()
-
 	hydraInterface := g.ZeusInterface.GetHydra()
 
 	globalMax := in.GetMaxResults()
@@ -834,8 +812,8 @@ func (g Gateway) GetByIndexStreamFromMany(in *hydrapb.GetByIndexStreamFromManyRe
 		// Per-query processing is wrapped in a closure so that CeaseVigil() is
 		// guaranteed by defer — including on panic. The previous code paired
 		// BeginVigil() with manual CeaseVigil() calls on every return branch;
-		// any missed branch (or a panic recovered by the function-level
-		// handlePanic) leaked the vigil permanently, which blocked the swamp's
+		// any missed branch (or a panic, recovered by the gateway's recover
+		// interceptor) leaked the vigil permanently, which blocked the swamp's
 		// Destroy()/Close() at WaitForActiveVigilsClosed() forever.
 		stop, err := func() (stop bool, err error) {
 			swampInterface.BeginVigil()
@@ -965,8 +943,6 @@ func (g Gateway) CompactSwamp(ctx context.Context, in *hydrapb.CompactSwampReque
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
 	if err != nil {
 		return nil, err
@@ -995,7 +971,6 @@ func (g Gateway) CompactSwamp(ctx context.Context, in *hydrapb.CompactSwampReque
 func (g Gateway) GetStream(in *hydrapb.GetStreamRequest, stream hydrapb.HydraideService_GetStreamServer) error {
 
 	// Do NOT use LockSystem for streaming RPCs.
-	defer handlePanic()
 
 	hydraInterface := g.ZeusInterface.GetHydra()
 
@@ -1021,7 +996,7 @@ func (g Gateway) GetStream(in *hydrapb.GetStreamRequest, stream hydrapb.Hydraide
 		// Per-query processing is wrapped in a closure so that CeaseVigil() is
 		// guaranteed by defer — including on panic. Manual CeaseVigil() on every
 		// branch leaks the vigil if any branch is missed or a panic is recovered
-		// by the function-level handlePanic, which then blocks the swamp's
+		// by the gateway's recover interceptor, which then blocks the swamp's
 		// Destroy()/Close() at WaitForActiveVigilsClosed() forever.
 		stop, err := func() (stop bool, err error) {
 			swampInterface.BeginVigil()
@@ -1093,8 +1068,6 @@ func (g Gateway) ShiftByKeys(ctx context.Context, in *hydrapb.ShiftByKeysRequest
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	// Validate the swamp name
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
 	if err != nil {
@@ -1164,8 +1137,6 @@ func (g Gateway) ShiftExpiredTreasures(ctx context.Context, in *hydrapb.ShiftExp
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	treasures, err := shiftExpiredOneSwamp(ctx, g, in)
 	if err != nil {
 		return nil, err
@@ -1227,8 +1198,6 @@ func (g Gateway) ShiftExpiredTreasuresMany(ctx context.Context, in *hydrapb.Shif
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	requests := in.GetRequests()
 	if len(requests) == 0 {
 		return &hydrapb.ShiftExpiredTreasuresManyResponse{Responses: nil}, nil
@@ -1260,8 +1229,6 @@ func (g Gateway) Destroy(ctx context.Context, in *hydrapb.DestroyRequest) (*hydr
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	// check and validate the name of the swamp
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, false)
 	if err != nil {
@@ -1291,7 +1258,6 @@ func (g Gateway) Destroy(ctx context.Context, in *hydrapb.DestroyRequest) (*hydr
 }
 
 func (g Gateway) DestroyBulk(stream hydrapb.HydraideService_DestroyBulkServer) error {
-	defer handlePanic()
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
@@ -1406,8 +1372,6 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	responses := make([]*hydrapb.DeleteResponse_SwampDeleteResponse, 0, len(in.GetSwamps()))
 
 	// deletedAnySwamp is set once a key of this request was deleted: a later
@@ -1519,8 +1483,6 @@ func (g Gateway) Count(ctx context.Context, in *hydrapb.CountRequest) (*hydrapb.
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	// try to count the treasures in all the swamps
 	var response []*hydrapb.CountSwamp
 
@@ -1595,8 +1557,6 @@ func (g Gateway) IsSwampExist(_ context.Context, in *hydrapb.IsSwampExistRequest
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	_, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
 	if err != nil {
 		if s, ok := status.FromError(err); ok {
@@ -1625,8 +1585,6 @@ func (g Gateway) IsKeyExist(_ context.Context, in *hydrapb.IsKeyExistRequest) (*
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	// check if the swamp name is correct and exist
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
@@ -1658,8 +1616,6 @@ func (g Gateway) AreKeysExist(_ context.Context, in *hydrapb.AreKeysExistRequest
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	// validate the swamp name
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, true)
@@ -1714,8 +1670,6 @@ func (g Gateway) SubscribeToEvents(in *hydrapb.SubscribeToEventsRequest, eventSe
 
 	// do not use the g.ZeusInterface.GetSafeops().LockSystem() because if we use it, we can never stop the server because of the active subscribers
 	// until the client closes the connection
-
-	defer handlePanic()
 
 	// check if the swamp name is correct
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, false)
@@ -1846,7 +1800,6 @@ func (g Gateway) SubscribeToInfo(in *hydrapb.SubscribeToInfoRequest, infoServer 
 
 	// do not use the g.ZeusInterface.GetSafeops().LockSystem() because if we use it, we can never stop the server because of the active subscribers
 	// until the client closes the connection
-	defer handlePanic()
 
 	// check if the swamp name is correct
 	swampName, err := checkSwampName(g.ZeusInterface, in.GetIslandID(), in.SwampName, false)
@@ -1886,7 +1839,6 @@ func (g Gateway) SubscribeToInfo(in *hydrapb.SubscribeToInfoRequest, infoServer 
 	}
 
 	defer func() {
-		handlePanic()
 		// remove the subscriber from the swamp when the client closes the connection
 		if err := hydraInterface.UnsubscribeFromSwampInfo(subscriberUUID, swampName); err != nil {
 			slog.Error("failed to unsubscribe the subscriber from the swamp",
@@ -1921,8 +1873,6 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
@@ -2003,8 +1953,6 @@ func (g Gateway) Uint32SliceDelete(ctx context.Context, in *hydrapb.Uint32SliceD
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
@@ -2127,8 +2075,6 @@ func (g Gateway) Uint32SliceSize(ctx context.Context, in *hydrapb.Uint32SliceSiz
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	if in.SwampName == "" {
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
 	}
@@ -2171,8 +2117,6 @@ func (g Gateway) Uint32SliceIsValueExist(ctx context.Context, in *hydrapb.Uint32
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
@@ -2223,8 +2167,6 @@ func (g Gateway) IncrementInt8(ctx context.Context, in *hydrapb.IncrementInt8Req
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		// return with grpc error message
@@ -2285,8 +2227,6 @@ func (g Gateway) IncrementInt16(ctx context.Context, in *hydrapb.IncrementInt16R
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	if in.SwampName == "" {
 		// return with grpc error message
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
@@ -2344,8 +2284,6 @@ func (g Gateway) IncrementInt32(ctx context.Context, in *hydrapb.IncrementInt32R
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		// return with grpc error message
@@ -2405,8 +2343,6 @@ func (g Gateway) IncrementInt64(ctx context.Context, in *hydrapb.IncrementInt64R
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	if in.SwampName == "" {
 		// return with grpc error message
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
@@ -2464,8 +2400,6 @@ func (g Gateway) IncrementUint8(ctx context.Context, in *hydrapb.IncrementUint8R
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		// return with grpc error message
@@ -2525,8 +2459,6 @@ func (g Gateway) IncrementUint16(ctx context.Context, in *hydrapb.IncrementUint1
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	if in.SwampName == "" {
 		// return with grpc error message
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
@@ -2584,8 +2516,6 @@ func (g Gateway) IncrementUint32(ctx context.Context, in *hydrapb.IncrementUint3
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		// return with grpc error message
@@ -2645,8 +2575,6 @@ func (g Gateway) IncrementUint64(ctx context.Context, in *hydrapb.IncrementUint6
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	if in.SwampName == "" {
 		// return with grpc error message
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
@@ -2704,8 +2632,6 @@ func (g Gateway) IncrementFloat32(ctx context.Context, in *hydrapb.IncrementFloa
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		// return with grpc error message
@@ -2765,8 +2691,6 @@ func (g Gateway) IncrementFloat64(ctx context.Context, in *hydrapb.IncrementFloa
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	if in.SwampName == "" {
 		// return with grpc error message
@@ -3184,15 +3108,6 @@ func parseOptionalTimestamps(from, to *timestamppb.Timestamp) (fromTime, toTime 
 		toTime = &t
 	}
 	return
-}
-
-func handlePanic() {
-	if r := recover(); r != nil {
-		// get the stack trace
-		stackTrace := debug.Stack()
-		// log the panic with the error and stack trace
-		slog.Error("grpc gateway panic", "error", r, "stack", string(stackTrace))
-	}
 }
 
 // checkSwampName check if the swamp name is valid and exist or not.

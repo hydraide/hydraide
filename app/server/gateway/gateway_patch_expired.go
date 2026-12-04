@@ -66,8 +66,6 @@ func (g Gateway) PatchExpiredTreasures(ctx context.Context, in *hydrapb.PatchExp
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	if in.GetSwampName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "SwampName cannot be empty")
 	}
@@ -168,8 +166,6 @@ func (g Gateway) PatchExpiredTreasuresMany(ctx context.Context, in *hydrapb.Patc
 
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	requests := in.GetRequests()
 	if len(requests) == 0 {

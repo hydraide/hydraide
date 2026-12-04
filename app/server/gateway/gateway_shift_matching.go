@@ -27,8 +27,6 @@ func (g Gateway) ShiftMatchingTreasures(ctx context.Context, in *hydrapb.ShiftMa
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	treasures, capReached, err := shiftMatchingOneSwamp(ctx, g, in)
 	if err != nil {
 		return nil, err
@@ -43,8 +41,6 @@ func (g Gateway) ShiftMatchingTreasures(ctx context.Context, in *hydrapb.ShiftMa
 func (g Gateway) ShiftMatchingTreasuresMany(ctx context.Context, in *hydrapb.ShiftMatchingTreasuresManyRequest) (*hydrapb.ShiftMatchingTreasuresManyResponse, error) {
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	requests := in.GetRequests()
 	if len(requests) == 0 {

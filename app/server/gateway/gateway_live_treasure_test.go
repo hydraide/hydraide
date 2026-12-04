@@ -285,12 +285,12 @@ func TestGateway_LiveTreasureKeepsChanging_IsNotAShutdown(t *testing.T) {
 const sdkRetryableStatusCodes = `["UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "INTERNAL", "UNKNOWN"]`
 
 // dialGatewayWithSDKRetry serves the rig's gateway over an in-memory gRPC
-// connection and returns a client with the SDK's retry policy (shorter
-// backoff), so a test sees what grpc-go replays.
-func dialGatewayWithSDKRetry(t *testing.T, rig *streamVigilRig) hydrapb.HydraideServiceClient {
+// connection (with the given server options) and returns a client with the
+// SDK's retry policy (shorter backoff), so a test sees what grpc-go replays.
+func dialGatewayWithSDKRetry(t *testing.T, rig *streamVigilRig, opts ...grpc.ServerOption) hydrapb.HydraideServiceClient {
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(opts...)
 	hydrapb.RegisterHydraideServiceServer(srv, rig.gw)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)

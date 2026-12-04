@@ -81,9 +81,9 @@ func (r *streamVigilRig) summonAndSeed(t *testing.T, key string) {
 // --- panic-injecting streams ------------------------------------------------
 //
 // Every method is a stub except Send(), which panics. Send() is invoked from
-// inside the per-query body *after* BeginVigil(). The function-level
-// defer handlePanic() recovers the panic and does NOT re-panic, so the RPC
-// returns normally. On the buggy (defer-less) code path the manual
+// inside the per-query body *after* BeginVigil(). The panic unwinds out of
+// the handler (in the server the recover interceptor turns it into an error
+// status; here the test recovers it). On the buggy (defer-less) code path the manual
 // CeaseVigil() is skipped during the stack unwind and the vigil leaks forever.
 
 type panicIndexStream struct {
@@ -143,8 +143,8 @@ func TestGetByIndexStreamFromMany_VigilNotLeakedOnPanic(t *testing.T) {
 		}},
 	}
 
-	// handlePanic() recovers the injected panic; the RPC returns without
-	// re-panicking. The recover happens inside the test goroutine, so guard it.
+	// The injected panic unwinds out of the handler (the server's recover
+	// interceptor is not in this direct call), so the test recovers it.
 	func() {
 		defer func() { _ = recover() }()
 		_ = rig.gw.GetByIndexStreamFromMany(req, &panicIndexStream{ctx: context.Background()})

@@ -23,8 +23,6 @@ func (g Gateway) PatchTreasures(ctx context.Context, in *hydrapb.PatchTreasuresR
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
 
-	defer handlePanic()
-
 	results, capReached, swampErr := patchTreasuresOneSwamp(ctx, g, in)
 	if swampErr != nil {
 		return nil, swampErr
@@ -200,8 +198,6 @@ func capPreCount(swampObj swamp.Swamp, predicate func(treasureForCount) bool) (i
 func (g Gateway) PatchTreasuresMany(ctx context.Context, in *hydrapb.PatchTreasuresManyRequest) (*hydrapb.PatchTreasuresManyResponse, error) {
 	g.ZeusInterface.GetSafeops().LockSystem()
 	defer g.ZeusInterface.GetSafeops().UnlockSystem()
-
-	defer handlePanic()
 
 	requests := in.GetRequests()
 	if len(requests) == 0 {

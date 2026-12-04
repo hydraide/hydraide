@@ -392,6 +392,11 @@ func (s *server) Start() error {
 		grpc.MaxRecvMsgSize(s.configuration.HydraMaxMessageSize),
 		grpc.UnaryInterceptor(unaryInterceptor),
 		grpc.StreamInterceptor(streamInterceptor),
+		// Innermost: a handler panic becomes an error status for the client
+		// (never OK with an empty response), and the outer interceptors above
+		// record and log that error.
+		grpc.ChainUnaryInterceptor(gateway.RecoverUnaryInterceptor),
+		grpc.ChainStreamInterceptor(gateway.RecoverStreamInterceptor),
 		grpc.KeepaliveParams(kaParams),
 		grpc.KeepaliveEnforcementPolicy(ep),
 	)
