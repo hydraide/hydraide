@@ -795,8 +795,10 @@ func (h *hydra) MarkShuttingDown() {
 	}
 	slog.Info("Hydra marked as shutting down — new writes will be rejected")
 	// Drop subscribers so subscribe loops watching IsShuttingDown can exit promptly.
-	h.eventSubscribers = sync.Map{}
-	h.infoSubscribers = sync.Map{}
+	// Clear, not a new sync.Map: replacing the struct raced with the summons
+	// and event callbacks that read the maps at the same moment.
+	h.eventSubscribers.Clear()
+	h.infoSubscribers.Clear()
 }
 
 const (
