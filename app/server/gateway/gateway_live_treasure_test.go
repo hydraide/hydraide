@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hydraide/hydraide/app/core/hydra"
 	"github.com/hydraide/hydraide/app/core/hydra/swamp"
 	"github.com/hydraide/hydraide/app/core/hydra/swamp/treasure"
 	"github.com/hydraide/hydraide/app/core/hydra/swamp/treasure/guard"
@@ -362,4 +363,129 @@ func TestGateway_LiveTreasureKeepsChanging_NoReplayAfterAWrite(t *testing.T) {
 		KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "b", Values: []uint32{9}}}})
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Uint32SlicePush: %v", err)
 	require.Greater(t, count("b")-before, 1, "the client retries a request that wrote nothing")
+}
+
+// failSummonFor makes summonForWrite fail for the swamp named failing the way
+// summonSwampForWrite does for a swamp that kept closing (codes.Unavailable,
+// in the SDK client's retry list), and counts the summons per swamp name.
+func failSummonFor(t *testing.T, failing string) func(swampName string) int {
+	t.Helper()
+	var mu sync.Mutex
+	calls := map[string]int{}
+	orig := summonForWrite
+	summonForWrite = func(ctx context.Context, h hydra.Hydra, islandID uint64, n name.Name) (swamp.Swamp, func(), error) {
+		mu.Lock()
+		calls[n.Get()]++
+		mu.Unlock()
+		if n.Get() == failing {
+			return nil, nil, status.Error(codes.Unavailable, "swamp "+failing+" kept closing across 3 summon attempts, write not applied")
+		}
+		return orig(ctx, h, islandID, n)
+	}
+	t.Cleanup(func() { summonForWrite = orig })
+	return func(swampName string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls[swampName]
+	}
+}
+
+// TestGateway_LaterSwampFailure_NoReplayAfterAWrite (6.32): Set answered a
+// later swamp's failed summon with the summon's code (Unavailable; a shutdown
+// is Unavailable too, an IsExistSwamp error Internal), which the SDK client
+// retries, after an earlier swamp of the request had saved a key: grpc-go
+// replayed the request and wrote that key again. The same held for a
+// multi-swamp Delete. Through a real gRPC client with the SDK's retry policy:
+// once a key was written the answer is codes.OutOfRange naming the failing
+// swamp, its reason and what was applied, and the earlier swamp is summoned
+// once; a request that wrote nothing is still replayed.
+func TestGateway_LaterSwampFailure_NoReplayAfterAWrite(t *testing.T) {
+	rig := newUint32DeleteRig(t, "later-swamp-fails", 0)
+	swampA := rig.swampName
+	swampB := name.New().Sanctuary("later-swamp-fails").Realm("realm").Swamp("sw-2").Get()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	set := func(c hydrapb.HydraideServiceClient, value string, swamps ...string) error {
+		reqs := make([]*hydrapb.SwampRequest, 0, len(swamps))
+		for _, s := range swamps {
+			v := value
+			reqs = append(reqs, &hydrapb.SwampRequest{IslandID: rig.islandID, SwampName: s, CreateIfNotExist: true, Overwrite: true,
+				KeyValues: []*hydrapb.KeyValuePair{{Key: "a", StringVal: &v}}})
+		}
+		_, err := c.Set(ctx, &hydrapb.SetRequest{Swamps: reqs})
+		return err
+	}
+
+	// both swamps exist (Delete only summons an existing swamp)
+	_, err := rig.gw.Set(ctx, &hydrapb.SetRequest{Swamps: []*hydrapb.SwampRequest{
+		{IslandID: rig.islandID, SwampName: swampB, CreateIfNotExist: true, Overwrite: true,
+			KeyValues: []*hydrapb.KeyValuePair{{Key: "keep", StringVal: protoStr("keep")}}},
+	}})
+	require.NoError(t, err)
+
+	summons := failSummonFor(t, swampB)
+	client := dialGatewayWithSDKRetry(t, rig)
+
+	t.Run("Set", func(t *testing.T) {
+		before := summons(swampA)
+		err := set(client, "v1", swampA, swampB)
+		require.Equal(t, codes.OutOfRange, status.Code(err), "Set: %v", err)
+		msg := status.Convert(err).Message()
+		require.Contains(t, msg, swampB)
+		require.Contains(t, msg, "kept closing")
+		require.Contains(t, msg, "swamps before it in this request were saved")
+		require.Equal(t, 1, summons(swampA)-before, "the saved swamp was written again by a replay")
+		require.Equal(t, "v1", getUint32Treasure(t, rig, "a").GetStringVal())
+	})
+
+	t.Run("SetThatWroteNothingIsRetried", func(t *testing.T) {
+		before := summons(swampB)
+		err := set(client, "v2", swampB)
+		require.Equal(t, codes.Unavailable, status.Code(err), "Set: %v", err)
+		require.Greater(t, summons(swampB)-before, 1, "the client retries a request that wrote nothing")
+	})
+
+	t.Run("Delete", func(t *testing.T) {
+		before := summons(swampA)
+		_, err := client.Delete(ctx, &hydrapb.DeleteRequest{Swamps: []*hydrapb.DeleteRequest_SwampKeys{
+			{IslandID: rig.islandID, SwampName: swampA, Keys: []string{"a"}},
+			{IslandID: rig.islandID, SwampName: swampB, Keys: []string{"keep"}},
+		}})
+		require.Equal(t, codes.OutOfRange, status.Code(err), "Delete: %v", err)
+		msg := status.Convert(err).Message()
+		require.Contains(t, msg, swampB)
+		require.Contains(t, msg, "were deleted")
+		require.Equal(t, 1, summons(swampA)-before, "the deleted swamp was deleted again by a replay")
+	})
+}
+
+// TestGateway_Uint32SlicePush_UnchangedPushIsRetried (6.32): a push whose
+// values were all present changed nothing, so a later key's failure leaves the
+// request retryable (ResourceExhausted), not OutOfRange.
+func TestGateway_Uint32SlicePush_UnchangedPushIsRetried(t *testing.T) {
+	rig := newUint32DeleteRig(t, "push-unchanged", 0)
+	ctx := context.Background()
+	keepSwampAlive(t, rig)
+	push := func(keys ...string) error {
+		pairs := make([]*hydrapb.KeySlicePair, 0, len(keys))
+		for _, k := range keys {
+			pairs = append(pairs, &hydrapb.KeySlicePair{Key: k, Values: []uint32{1}})
+		}
+		_, err := rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{IslandID: rig.islandID, SwampName: rig.swampName,
+			KeySlicePairs: pairs})
+		return err
+	}
+	require.NoError(t, push("c"))
+	// reload the swamp from disk: the change flags of a treasure stay set
+	// after a save, so only a loaded treasure saves as unchanged
+	hy := rig.gw.ZeusInterface.GetHydra()
+	sw, err := hy.SummonSwamp(ctx, rig.islandID, name.Load(rig.swampName))
+	require.NoError(t, err)
+	sw.Close()
+	require.NoError(t, sw.WaitForGracefulClose(ctx))
+
+	failGuardFor(t, "b")
+	err = push("c", "b")
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Uint32SlicePush: %v", err)
 }

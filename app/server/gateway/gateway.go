@@ -229,9 +229,11 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 
 	var swampResponses []*hydrapb.SwampResponse
 
-	// savedAny is set once a key of this request reached Save: from then on a
-	// failing key must not be answered with a code the client retries, the
-	// replay would write the saved keys a second time
+	// savedAny is set once a Save of this request changed a key: from then on
+	// no failure (a key, a later swamp's summon or existence check) may be
+	// answered with a code the client retries, the replay would write the
+	// saved keys a second time. A Save that changed nothing (StatusSame) does
+	// not count: replaying it writes the same value again.
 	savedAny := false
 
 	for _, swampRequest := range in.GetSwamps() {
@@ -277,7 +279,7 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 
 			// mutating path: summon with the vigil already held, so the write
 			// cannot land in an instance that is being torn down
-			swampInterface, releaseVigil, err := summonSwampForWrite(ctx, hydraInterface, swampRequest.GetIslandID(), swampName)
+			swampInterface, releaseVigil, err := summonForWrite(ctx, hydraInterface, swampRequest.GetIslandID(), swampName)
 			if err != nil {
 				// return with grpc error message
 				internalError = err
@@ -325,7 +327,9 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 					keyValuesToTreasure(item, treasureInterface, guardID)
 
 					treasureStatus := treasureInterface.Save(guardID)
-					savedAny = true
+					if treasureStatus != treasure.StatusSame {
+						savedAny = true
+					}
 
 					// save the treasure to the Hydra
 					responseStatus := convertTreasureStatusToPbStatus(treasureStatus)
@@ -349,8 +353,16 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 		}()
 
 		if internalError != nil {
+			internalError = hydraErrorStatus(internalError)
+			// a key failure already carries the right code (see
+			// liveTreasureKeepsChangingStatus); a swamp-level failure after
+			// an earlier swamp saved a key must not be retried either
+			if savedAny && status.Code(internalError) != codes.OutOfRange {
+				return nil, appliedThenFailedStatus(internalError, fmt.Sprintf("swamp %q", swampRequest.GetSwampName()),
+					"the swamps before it in this request were saved, this swamp and the ones after it were not")
+			}
 			// return with grpc error message
-			return nil, hydraErrorStatus(internalError)
+			return nil, internalError
 		}
 
 		swampResponses = append(swampResponses, swampResponse)
@@ -1398,6 +1410,13 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 
 	responses := make([]*hydrapb.DeleteResponse_SwampDeleteResponse, 0, len(in.GetSwamps()))
 
+	// deletedAnySwamp is set once a key of this request was deleted: a later
+	// swamp's failure is then not answered with a code the client retries. A
+	// replay would report the deleted keys NOT_FOUND and delete a key another
+	// client re-created in between.
+	deletedAnySwamp := false
+	const deleteDone = "the keys of the swamps before it in this request were deleted, this swamp and the ones after it were not touched"
+
 	// validate all the requests
 	for _, swampRequest := range in.GetSwamps() {
 
@@ -1408,6 +1427,9 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 			// only a missing swamp or a bad name is a per-swamp answer; a
 			// hydra error (e.g. shutdown in progress) fails the whole call
 			if code := status.Code(err); code != codes.FailedPrecondition && code != codes.InvalidArgument {
+				if deletedAnySwamp {
+					return nil, appliedThenFailedStatus(err, fmt.Sprintf("swamp %q", swampRequest.GetSwampName()), deleteDone)
+				}
 				return nil, err
 			}
 			responses = append(responses, &hydrapb.DeleteResponse_SwampDeleteResponse{
@@ -1421,8 +1443,11 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 
 		// mutating path: the vigil is taken inside, so this delete cannot land
 		// in a swamp instance that is already being torn down
-		swampInterface, releaseVigil, err := summonSwampForWrite(ctx, hydraInterface, swampRequest.GetIslandID(), swampNameObj)
+		swampInterface, releaseVigil, err := summonForWrite(ctx, hydraInterface, swampRequest.GetIslandID(), swampNameObj)
 		if err != nil {
+			if deletedAnySwamp {
+				return nil, appliedThenFailedStatus(err, fmt.Sprintf("swamp %q", swampRequest.GetSwampName()), deleteDone)
+			}
 			// return with grpc error message
 			return nil, err
 		}
@@ -1460,6 +1485,7 @@ func (g Gateway) Delete(ctx context.Context, in *hydrapb.DeleteRequest) (*hydrap
 				if deleteKeyKeepSwamp(swampInterface, key) {
 					statusPair.Status = hydrapb.Status_DELETED
 					deletedAny = true
+					deletedAnySwamp = true
 				} else {
 					statusPair.Status = hydrapb.Status_NOT_FOUND
 				}
@@ -1945,12 +1971,16 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 			}
 			defer treasureObj.ReleaseTreasureGuard(guardID)
 
-			if err := treasureObj.Uint32SlicePush(pair.GetValues()); err != nil {
-				errorsWhilePush = append(errorsWhilePush, err.Error())
+			pushErr := treasureObj.Uint32SlicePush(pair.GetValues())
+			if pushErr != nil {
+				errorsWhilePush = append(errorsWhilePush, pushErr.Error())
 			}
 
-			treasureObj.Save(guardID)
-			pushedAny = true
+			// only a push that changed the slice makes a replay unsafe; a
+			// failed push or one whose values were all present wrote nothing
+			if treasureObj.Save(guardID) != treasure.StatusSame && pushErr == nil {
+				pushedAny = true
+			}
 
 		}()
 
@@ -3076,6 +3106,23 @@ func hydraErrorStatus(err error) error {
 
 // guardLiveTreasure is swamp.GuardLiveTreasure; a test replaces it to make it fail.
 var guardLiveTreasure = swamp.GuardLiveTreasure
+
+// summonForWrite is summonSwampForWrite for the multi-swamp writes (Set,
+// Delete); a test replaces it to fail the summon of a later swamp.
+var summonForWrite = summonSwampForWrite
+
+// appliedThenFailedStatus answers a request that failed at failedAt after an
+// earlier part of it was applied (done says which part). err's code may be
+// one the Go SDK client retries (Unavailable for a shutdown or a swamp that
+// kept closing, Internal for a hydra error); a replay would apply that part
+// a second time, so the answer is codes.OutOfRange, which the client does not
+// retry (see liveTreasureKeepsChangingStatus). The message keeps err's code
+// and message.
+func appliedThenFailedStatus(err error, failedAt, done string) error {
+	st := status.Convert(err)
+	return status.Error(codes.OutOfRange, fmt.Sprintf("%s: %s (%s); %s; do not repeat the whole request, the applied part would be applied again",
+		failedAt, st.Message(), st.Code(), done))
+}
 
 // liveTreasureKeepsChangingStatus answers a write whose key's treasure was
 // replaced on every guard attempt (swamp.ErrLiveTreasureKeepsChanging), a
