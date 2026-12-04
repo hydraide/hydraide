@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,8 +15,11 @@ import (
 	hydrapb "github.com/hydraide/hydraide/sdk/go/hydraidego/v3/hydraidepbgo"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 // raceDetachedTreasure makes a write wait for the guard of key's treasure
@@ -220,29 +225,141 @@ func failGuardFor(t *testing.T, key string) {
 	t.Cleanup(func() { guardLiveTreasure = orig })
 }
 
-// TestGateway_LiveTreasureKeepsChanging_IsNotAShutdown (6.26): Set and
+// TestGateway_LiveTreasureKeepsChanging_IsNotAShutdown (6.26, 6.28): Set and
 // Uint32SlicePush answered a key whose treasure kept being replaced with
-// codes.Aborted, which the Go SDK reports as ErrorShuttingDown. The answer is
-// codes.ResourceExhausted, which the SDK client's retry policy retries, and
-// the message says what the request already wrote.
+// codes.Aborted, which the Go SDK reports as ErrorShuttingDown. A request that
+// wrote nothing is answered with codes.ResourceExhausted, which the SDK
+// client's retry policy retries; one that already saved another key gets
+// codes.OutOfRange, which it does not retry (a replay would save those keys
+// again), and the message says what was saved.
 func TestGateway_LiveTreasureKeepsChanging_IsNotAShutdown(t *testing.T) {
 	rig := newUint32DeleteRig(t, "live-keeps-changing", 0)
 	ctx := context.Background()
 	keepSwampAlive(t, rig)
 	failGuardFor(t, "b")
 
+	set := func(keys ...string) error {
+		kvs := make([]*hydrapb.KeyValuePair, 0, len(keys))
+		for _, k := range keys {
+			v := "v" + k
+			kvs = append(kvs, &hydrapb.KeyValuePair{Key: k, StringVal: &v})
+		}
+		_, err := rig.gw.Set(ctx, &hydrapb.SetRequest{Swamps: []*hydrapb.SwampRequest{{
+			IslandID: rig.islandID, SwampName: rig.swampName, CreateIfNotExist: true, Overwrite: true, KeyValues: kvs,
+		}}})
+		return err
+	}
+	push := func(keys ...string) error {
+		pairs := make([]*hydrapb.KeySlicePair, 0, len(keys))
+		for _, k := range keys {
+			pairs = append(pairs, &hydrapb.KeySlicePair{Key: k, Values: []uint32{1}})
+		}
+		_, err := rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{IslandID: rig.islandID, SwampName: rig.swampName,
+			KeySlicePairs: pairs})
+		return err
+	}
+
+	// the failing key is the first one: nothing written, retryable
+	err := set("b", "a")
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Set: %v", err)
+	require.Contains(t, status.Convert(err).Message(), "nothing in this request was written")
+	err = push("b")
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Uint32SlicePush: %v", err)
+
+	// a key before the failing one was saved: not retryable
+	err = set("a", "b")
+	require.Equal(t, codes.OutOfRange, status.Code(err), "Set: %v", err)
+	require.Contains(t, status.Convert(err).Message(), "before it in this request were saved")
+	require.Equal(t, "va", getUint32Treasure(t, rig, "a").GetStringVal(), "the key before the failing one is saved")
+
+	// a push goes on with the keys after the failing one: also not retryable
+	err = push("b", "c")
+	require.Equal(t, codes.OutOfRange, status.Code(err), "Uint32SlicePush: %v", err)
+	require.Contains(t, status.Convert(err).Message(), "other keys of this request were pushed")
+	require.Equal(t, []uint32{1}, getUint32Treasure(t, rig, "c").GetUint32Slice())
+}
+
+// sdkRetryableStatusCodes is the RetryableStatusCodes list of the Go SDK
+// client's service config (sdk/go/hydraidego/client/client.go).
+const sdkRetryableStatusCodes = `["UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "INTERNAL", "UNKNOWN"]`
+
+// dialGatewayWithSDKRetry serves the rig's gateway over an in-memory gRPC
+// connection and returns a client with the SDK's retry policy (shorter
+// backoff), so a test sees what grpc-go replays.
+func dialGatewayWithSDKRetry(t *testing.T, rig *streamVigilRig) hydrapb.HydraideServiceClient {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	hydrapb.RegisterHydraideServiceServer(srv, rig.gw)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	serviceConfig := `{"methodConfig": [{
+		"name": [{"service": "hydraidepbgo.HydraideService"}],
+		"waitForReady": true,
+		"retryPolicy": {"MaxAttempts": 100, "InitialBackoff": ".01s", "MaxBackoff": ".05s", "BackoffMultiplier": 1.5,
+			"RetryableStatusCodes": ` + sdkRetryableStatusCodes + `}}]}`
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultServiceConfig(serviceConfig))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return hydrapb.NewHydraideServiceClient(conn)
+}
+
+// TestGateway_LiveTreasureKeepsChanging_NoReplayAfterAWrite (6.28): with
+// codes.ResourceExhausted for every such failure, the SDK client replayed a
+// request whose earlier keys were already saved, so they were saved again
+// (CatalogCreateMany then reports its own keys as existing, a push puts back
+// values a racing delete removed). Through a real gRPC client with the SDK's
+// retry policy, the saved keys go through the guard and Save exactly once; a
+// request that wrote nothing is still replayed.
+func TestGateway_LiveTreasureKeepsChanging_NoReplayAfterAWrite(t *testing.T) {
+	rig := newUint32DeleteRig(t, "live-keeps-changing-replay", 0)
+	keepSwampAlive(t, rig)
+
+	var mu sync.Mutex
+	calls := map[string]int{}
+	orig := guardLiveTreasure
+	guardLiveTreasure = func(s swamp.TreasureCreator, k string) (treasure.Treasure, guard.ID, error) {
+		mu.Lock()
+		calls[k]++
+		mu.Unlock()
+		if k == "b" {
+			return nil, 0, swamp.ErrLiveTreasureKeepsChanging
+		}
+		return orig(s, k)
+	}
+	t.Cleanup(func() { guardLiveTreasure = orig })
+	count := func(k string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls[k]
+	}
+
+	client := dialGatewayWithSDKRetry(t, rig)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	va, vb := "va", "vb"
-	_, err := rig.gw.Set(ctx, &hydrapb.SetRequest{Swamps: []*hydrapb.SwampRequest{{
+	_, err := client.Set(ctx, &hydrapb.SetRequest{Swamps: []*hydrapb.SwampRequest{{
 		IslandID: rig.islandID, SwampName: rig.swampName, CreateIfNotExist: true, Overwrite: true,
 		KeyValues: []*hydrapb.KeyValuePair{{Key: "a", StringVal: &va}, {Key: "b", StringVal: &vb}},
 	}}})
 	require.Error(t, err)
-	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Set: %v", err)
-	require.Contains(t, status.Convert(err).Message(), "before it in this request were saved")
-	require.Equal(t, "va", getUint32Treasure(t, rig, "a").GetStringVal(), "the key before the failing one is saved")
+	require.NotEqual(t, codes.ResourceExhausted, status.Code(err), "Set: %v", err)
+	require.Equal(t, 1, count("a"), "Set: the saved key a was written by a replay")
 
-	_, err = rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{IslandID: rig.islandID, SwampName: rig.swampName,
-		KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "b", Values: []uint32{1}}}})
+	_, err = client.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{IslandID: rig.islandID, SwampName: rig.swampName,
+		KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "c", Values: []uint32{7}}, {Key: "b", Values: []uint32{8}}}})
 	require.Error(t, err)
+	require.Equal(t, 1, count("c"), "Uint32SlicePush: the pushed key c was pushed by a replay")
+
+	// a request that wrote nothing is replayed by the client
+	before := count("b")
+	_, err = client.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{IslandID: rig.islandID, SwampName: rig.swampName,
+		KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "b", Values: []uint32{9}}}})
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Uint32SlicePush: %v", err)
+	require.Greater(t, count("b")-before, 1, "the client retries a request that wrote nothing")
 }

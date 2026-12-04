@@ -229,6 +229,11 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 
 	var swampResponses []*hydrapb.SwampResponse
 
+	// savedAny is set once a key of this request reached Save: from then on a
+	// failing key must not be answered with a code the client retries, the
+	// replay would write the saved keys a second time
+	savedAny := false
+
 	for _, swampRequest := range in.GetSwamps() {
 
 		swampResponse := &hydrapb.SwampResponse{
@@ -310,7 +315,7 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 					// while this call waited would lose the value
 					treasureInterface, guardID, err := guardLiveTreasure(swampInterface, item.Key)
 					if err != nil {
-						internalError = liveTreasureKeepsChangingStatus(item.Key, err,
+						internalError = liveTreasureKeepsChangingStatus(item.Key, err, savedAny,
 							"the keys and swamps before it in this request were saved, this key and the ones after it were not")
 						return
 					}
@@ -320,6 +325,7 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 					keyValuesToTreasure(item, treasureInterface, guardID)
 
 					treasureStatus := treasureInterface.Save(guardID)
+					savedAny = true
 
 					// save the treasure to the Hydra
 					responseStatus := convertTreasureStatusToPbStatus(treasureStatus)
@@ -1915,7 +1921,11 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 	defer releaseVigil()
 
 	var errorsWhilePush []string
-	var abortedPush error
+	// the first key whose treasure kept being replaced, and whether any key
+	// of the request was pushed and saved (see liveTreasureKeepsChangingStatus)
+	var abortedKey string
+	var abortedErr error
+	pushedAny := false
 
 	for _, pair := range in.KeySlicePairs {
 
@@ -1928,9 +1938,8 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 			// pushed into the detached one are lost.
 			treasureObj, guardID, err := guardLiveTreasure(swampObj, pair.GetKey())
 			if err != nil {
-				if abortedPush == nil {
-					abortedPush = liveTreasureKeepsChangingStatus(pair.GetKey(), err,
-						"the other keys of this request were pushed")
+				if abortedErr == nil {
+					abortedKey, abortedErr = pair.GetKey(), err
 				}
 				return
 			}
@@ -1941,13 +1950,15 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 			}
 
 			treasureObj.Save(guardID)
+			pushedAny = true
 
 		}()
 
 	}
 
-	if abortedPush != nil {
-		return nil, abortedPush
+	if abortedErr != nil {
+		return nil, liveTreasureKeepsChangingStatus(abortedKey, abortedErr, pushedAny,
+			"the other keys of this request were pushed")
 	}
 
 	if len(errorsWhilePush) > 0 {
@@ -3068,17 +3079,33 @@ var guardLiveTreasure = swamp.GuardLiveTreasure
 
 // liveTreasureKeepsChangingStatus answers a write whose key's treasure was
 // replaced on every guard attempt (swamp.ErrLiveTreasureKeepsChanging), a
-// transient conflict on a hot key. done says what the request wrote before
-// it gave up.
+// transient conflict on a hot key. applied says whether the request already
+// saved another key; done says what it saved in that case.
 //
-// The code is codes.ResourceExhausted, not codes.Aborted: the Go SDK reads
-// Aborted as "the server is shutting down" (statusToError: ErrorShuttingDown).
-// ResourceExhausted is in the SDK client's retry policy, so the stock client
-// retries the call with backoff; the request is safe to repeat (a Set writes
-// the same values again, a push skips values already in the slice). If every
-// retry fails, the SDK reports ErrCodeUnknown with this message.
-func liveTreasureKeepsChangingStatus(key string, err error, done string) error {
-	return status.Error(codes.ResourceExhausted, fmt.Sprintf("key %q: %v; %s; the request can be repeated", key, err, done))
+// codes.Aborted is not used: the Go SDK reads it as "the server is shutting
+// down" (ErrorShuttingDown).
+//
+// Nothing applied: codes.ResourceExhausted. It is in the Go SDK client's
+// retry policy (client.go RetryableStatusCodes), so grpc-go replays the call
+// with backoff; a replay of a request that wrote nothing is the same as the
+// client sending it again later.
+//
+// Something applied: codes.OutOfRange, which the client does not retry. A
+// replay would apply the saved keys a second time: CatalogCreateMany would
+// report ErrCodeAlreadyExists for keys this call created, CatalogSaveMany
+// would read NEW as NOTHING_CHANGED, a newer write of another client to a
+// saved key would be overwritten with this request's older value, and a push
+// would put back values that a racing Uint32SliceDelete removed. The client's
+// retry list also holds UNAVAILABLE, DEADLINE_EXCEEDED, INTERNAL and UNKNOWN;
+// FailedPrecondition reads as "swamp not found" for Uint32SlicePush in the SDK
+// (errorHandler), NotFound as a missing key, AlreadyExists as an existing key,
+// DataLoss as corruption. OutOfRange has no special meaning in the SDK: the
+// caller gets ErrCodeUnknown with this message, which says what was saved.
+func liveTreasureKeepsChangingStatus(key string, err error, applied bool, done string) error {
+	if !applied {
+		return status.Error(codes.ResourceExhausted, fmt.Sprintf("key %q: %v; nothing in this request was written, the request can be repeated", key, err))
+	}
+	return status.Error(codes.OutOfRange, fmt.Sprintf("key %q: %v; %s; do not repeat the whole request, the saved keys would be written again", key, err, done))
 }
 
 // convertTreasureStatusToPbStatus converts the treasure status from the hydra to the protobuf status
