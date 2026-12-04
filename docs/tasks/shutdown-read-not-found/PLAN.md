@@ -111,6 +111,16 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 
 ## Open for a later release (found in review, pre-existing, not data loss caused by this branch)
 
+- (soak, 2026-12-04, pre-existing) A write that waits for the guard of a treasure that a delete or shift removes
+  meanwhile saves the stale, deleted treasure: `IncrementXxx` resolves the treasure before the guard, finds its
+  content cleared (Void) and starts from 0; if another call re-created the key in between, `SaveFunction` takes
+  the existing-key branch with an object that is no longer the key's live treasure. The increment is
+  acknowledged and lost in memory, and its batch writes a delete marker for the key. Seen once in the -race soak
+  (seed 7: `+1 -> 1`, `-4 -> -4`, shift then observed 1); a deterministic swamp-level repro (hold the guard,
+  delete, re-create, release) shows the same result. Fix direction: after taking the guard, re-check that the
+  treasure is still the key's live one and retry on the live one (as `deleteKeyKeepSwamp` does), in the
+  increment, patch, Set and slice paths.
+
 - `chroniclerV2.Load` only logs a failure and returns an empty swamp; a later write + delete then destroys the
   unreadable file (same on `main` via DeleteTreasure auto-destroy). Needs Load to report errors.
 - Empty `.hyd` files left by older versions are not cleaned up (needs a "loaded cleanly with 0 entries" signal).
@@ -253,6 +263,11 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       (fails on the old code); `TestPhantomEmptyBeaconRace` now closes its swamps (their tickers recreated the
       folder during the TempDir cleanup). Smoke 15/15 clean on the fixed gate with the instrumentation still in and the
       folder hardening left out (old gate: 5/15 failed).
+      Soak after 6.17 + 6.18 (`HYDRAIDE_STRESS_ZERO_CLOSE=1`, 10 min each): seeds 61 and 44 clean; seed 7 with
+      -race failed on two pre-existing problems: a data race in `MarkShuttingDown` (it replaced the subscriber
+      `sync.Map`s under concurrent readers; fixed, `TestMarkShuttingDown_ClearsSubscribersWhileTheyAreRead`
+      fails under -race on the old code) and one lost increment (see "Open for a later release"); seed 7 and
+      seed 9 with -race clean after the race fix. Smoke 30/30 clean.
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,

@@ -166,6 +166,9 @@ data as empty while the server was stopping.
   file or directory` and lost its changes, and deleted keys could come back. Any write interval was
   affected; most likely under many concurrent calls to one swamp. The guard is fixed, and a writer
   now recreates a missing folder before it creates the swamp file.
+- **Data race at shutdown (pre-existing, at least since `v2.1.1` to `v3.19.11`):** marking the
+  server as shutting down replaced the subscriber lists while running calls read them. No data loss
+  was seen from it; the lists are now cleared in place.
 - **Go SDK `ProfileSaveBatch`: one swamp the server could not open stopped the whole batch
   (pre-existing, since the SDK `v3.0.0` `ProfileSaveBatch`):** the server's delete step stops at the
   first such swamp after deleting the stale fields of the earlier ones, and the SDK then returned an
