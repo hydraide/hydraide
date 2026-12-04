@@ -149,8 +149,11 @@ data as empty while the server was stopping.
   `Set`, `Uint32SlicePush`, every `Increment*`, `PatchTreasures`. The write now checks, once it
   holds the lock, that the treasure is still the stored one, and otherwise starts over with the
   stored one. If the key is replaced again on every one of 1000 attempts, `Set` and
-  `Uint32SlicePush` fail with `codes.ResourceExhausted`, which the Go SDK client retries; the
-  message names the key, and a `Set` keeps the keys it wrote before that key.
+  `Uint32SlicePush` fail. When the call has not written anything yet the code is
+  `codes.ResourceExhausted`, which the Go SDK client retries. When it already wrote other keys (a
+  `Set` keeps the keys before that key, a push writes the other keys) the code is `codes.OutOfRange`,
+  which the client does not retry, because repeating the call would write those keys a second time;
+  the Go SDK reports it as `ErrCodeUnknown`. The message names the key and says what was written.
 - **An in-memory swamp could lose a write that raced a delete of its last key (pre-existing, at
   least since `v2.1.1` to `v3.19.11`):** the delete removes the emptied swamp. A write that started
   just before could land while it waited for the running calls; until `v3.19.10` the swamp was
