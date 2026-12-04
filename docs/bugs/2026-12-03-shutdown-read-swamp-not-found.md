@@ -176,6 +176,15 @@ data as empty while the server was stopping.
   key is written again. Downgrading stays possible: older servers read the new records and see the
   zero values as void, as they always did.
 
+- **A request whose handler panicked answered success (pre-existing, since the first open-source
+  release `2.0.7` to `v3.19.11`):** the gateway handlers caught a panic, only logged it and returned
+  an empty answer with OK, so the client took a write that stopped midway (possibly half applied)
+  as done, and a stream that broke off as complete. A panic in the few calls without that catch
+  (`Heartbeat`, the telemetry calls) stopped the whole server. Every call, single and streaming,
+  now answers a panic with `codes.OutOfRange` and the message "internal panic in <method>: ...;
+  the request may be partly applied, do not repeat it blindly". The Go SDK client does not repeat
+  it and reports it as `ErrCodeUnknown`; the server logs the stack trace as before.
+
 - **A V1 swamp with a dangling link or a chunk removed during the load came up empty (in the
   `v3.19.12` load fix above, unreleased):** the per-file open error looked like a missing swamp
   folder. Only a missing folder is an empty swamp now; any per-file error refuses the swamp.

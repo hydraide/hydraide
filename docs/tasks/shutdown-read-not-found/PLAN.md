@@ -479,6 +479,31 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       `sortOrder` kept) and `beacon.TestTimeSorts_RecordTheirOrder` (a guard, passes on the old code). Old code:
       `the build read the sort keys 3066 times, want 200` and `ReindexExpiration read the expiration times 2174
       times, want 220`.
+- [x] 6.34 (pre-existing) A gateway handler panic answered OK: 45 handlers deferred `handlePanic()`, which
+      recovered and only logged, so the handler returned its zero values and the client got OK with an empty
+      response (a write could be half applied while the client believed it succeeded; a stream ended as if
+      complete). Handlers without it (`Heartbeat`, the telemetry RPCs) crashed the whole server on a panic.
+      Fix: the per-handler `defer handlePanic()` is gone; `gateway.RecoverUnaryInterceptor` and
+      `RecoverStreamInterceptor` (new `gateway_panic.go`), registered in `server.go` as the innermost
+      interceptors (`ChainUnaryInterceptor`/`ChainStreamInterceptor` after the logging/telemetry one, which so
+      records the failure), recover every handler panic, unary and streaming, log the stack as before and answer
+      `codes.OutOfRange` "internal panic in <method>: <value>; the request may be partly applied, do not repeat
+      it blindly". The server cannot know whether the request applied anything, so the code is the one the SDK
+      client does not retry and does not map to shutdown or not-found (`statusToError` -> `ErrCodeUnknown`), as
+      in 6.28/6.32. The handler's defers (`UnlockSystem`, `CeaseVigil`, vigil releases) still run while the
+      panic unwinds. `handlePanic` stays only for the subscription event/info callbacks, which run on the
+      goroutine of the swamp change (often another client's write) and must not fail that write. The no-op
+      `handlePanic()` call inside `SubscribeToInfo`'s deferred cleanup closure (`recover` not called directly by
+      the deferred function) is removed. Why interceptors and not named returns: one place covers every unary
+      and streaming RPC including future ones and the ones without a recover, versus 45 signature changes where
+      a missed one stays silent. Other `recover()` sites checked: `app/server/main.go` `panicHandler` (process
+      level, stops the server), `app/panichandler` (`SafeGo*` for background goroutines; `Recover*` unused),
+      `app/tools/hydscan` (CLI); none answers a client. `app/core` has none. Tests
+      `TestGateway_HandlerPanic_UnaryReachesClientAsError` (bufconn client with the SDK retry policy, `Set`
+      with a panicking `summonForWrite`: `OutOfRange`, summoned once, a following `Set` succeeds so the system
+      lock was released) and `TestGateway_HandlerPanic_StreamReachesClientAsError` (`DestroyBulk` on a gateway
+      without Zeus: `OutOfRange`). Old code (handlers with `defer handlePanic()`, interceptors present): `An
+      error is expected but got nil` and `expected: 0xb actual: 0x2` (the stream ended with io.EOF).
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -574,4 +599,5 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.29: snapshot sort for `AddAndSort` (and the 6.23 fallback) | Also the `refileInIndex` out-of-order fallback sorts on a snapshot (`SortWith`); `buildBeacon` keeps `sortBeaconBy` (key/time `sort.Slice` with live reads, unstable, pre-existing; moved to the snapshot sort in 6.33) | The build runs once under `beaconBuildMu` on a fresh beacon; changing those pre-existing methods was out of scope. |
 | 2026-12-04 | 6.32: fix the swamp-level failures of `Set` after a write (review named `Set` and asked to check the other multi-item writes) | Also the multi-swamp `Delete`; `savedAny`/`pushedAny` only on a real change | `Delete` had the same shape (a later swamp failing with a retried code after earlier keys were deleted). The other multi-item handlers either fail only before applying anything or report per-entry errors in a successful response. |
 | 2026-12-04 | 6.33: move the build, `ReindexExpiration` and the `PatchExpired` DESC sort to the snapshot sort (`orderFor(...).sort` / `SortWith` suggested) | The eight key/time `SortBy*` methods sort on a snapshot themselves (`sortBySnapshot`, the same `beacon.SnapshotSort` as `indexOrders`) and keep `sortOrder`; `sortBeaconBy` unchanged | `SortWith` does not set `sortOrder`, and the methods are part of the beacon interface and its tests; changing their bodies moves every caller (build, `PatchExpired`) at once. Removing them would only move the same code. |
+| 2026-12-04 | 6.34: named returns with `handlePanic(&err)` or interceptors | Interceptors; DestroyBulk's raw worker and progress goroutines are not covered (a panic there still crashes the server, pre-existing, not a swallow-as-success) | One recover for every RPC, also the ones that had none; named returns would change 45 signatures and miss future handlers. |
 | 2026-12-04 | 6.31: value index pairs are never dropped | Kept as is, documented | Dropping an unused pair needs a usage clock and a rebuild cost on the next read; up to 11 pairs per swamp is the bound (one per value type actually read). A follow-up if a swamp is read by many value types. |
