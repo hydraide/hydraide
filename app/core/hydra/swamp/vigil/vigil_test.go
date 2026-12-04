@@ -104,3 +104,78 @@ func TestCeaseBetweenCheckAndWaitWakesTheWaiter(t *testing.T) {
 		t.Fatal("WaitForActiveVigilsClosed missed the wakeup of a CeaseVigil between its check and its Wait")
 	}
 }
+
+// TestExtraCeaseDoesNotHideNextVigil covers a release without a matching
+// BeginVigil (the auto-destroy paths used to release the caller's vigil and
+// the caller released it again). The count went to -1, so the next
+// BeginVigil only brought it to 0: HasActiveVigils reported no operation and
+// WaitForActiveVigilsClosed returned while that operation was still running,
+// so a close or destroy could run under a live writer. The count must never
+// go below zero.
+func TestExtraCeaseDoesNotHideNextVigil(t *testing.T) {
+	v := New()
+
+	v.BeginVigil()
+	v.CeaseVigil()
+	v.CeaseVigil() // one release too many
+
+	v.BeginVigil() // a live operation
+	if !v.HasActiveVigils() {
+		t.Fatal("an extra release hid the live vigil from HasActiveVigils")
+	}
+
+	waitReturned := make(chan struct{})
+	go func() {
+		v.WaitForActiveVigilsClosed()
+		close(waitReturned)
+	}()
+	select {
+	case <-waitReturned:
+		t.Fatal("WaitForActiveVigilsClosed returned while a vigil was still active")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	v.CeaseVigil()
+	select {
+	case <-waitReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForActiveVigilsClosed did not return after the last release")
+	}
+	if v.HasActiveVigils() {
+		t.Fatal("no vigil should be active")
+	}
+}
+
+// TestWaitForActiveVigilsClosedWithin covers the time-limited wait: it
+// reports false when the limit runs out with a vigil still active, true as
+// soon as the last vigil is released, and only checks the count for a limit
+// of zero.
+func TestWaitForActiveVigilsClosedWithin(t *testing.T) {
+	v := New()
+	if !v.WaitForActiveVigilsClosedWithin(0) {
+		t.Fatal("no vigil: the zero-limit check must report true")
+	}
+
+	v.BeginVigil()
+	if v.WaitForActiveVigilsClosedWithin(0) {
+		t.Fatal("an active vigil: the zero-limit check must report false")
+	}
+	start := time.Now()
+	if v.WaitForActiveVigilsClosedWithin(50 * time.Millisecond) {
+		t.Fatal("the vigil is still active, the wait must time out")
+	}
+	if waited := time.Since(start); waited < 50*time.Millisecond {
+		t.Fatalf("the wait returned after %s, before its limit", waited)
+	}
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		v.CeaseVigil()
+	}()
+	if !v.WaitForActiveVigilsClosedWithin(5 * time.Second) {
+		t.Fatal("the wait must report true once the last vigil is released")
+	}
+	if got := v.ActiveVigils(); got != 0 {
+		t.Fatalf("ActiveVigils = %d, want 0", got)
+	}
+}
