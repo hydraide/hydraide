@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"github.com/hydraide/hydraide/app/core/compressor"
 	"io"
 	"log/slog"
@@ -364,6 +365,12 @@ func (fs *filesystem) GetFile(filePath string) ([][]byte, error) {
 // GetAllFileContents reads the contents of all files in the specified folder,
 // excluding any files listed in excludedFiles.
 // Returns a map where each filename maps to a slice of binary segments ([]byte).
+//
+// A file that cannot be opened or read (permission, I/O error, too many open
+// files) fails the whole call: its data may be intact, and skipping it would
+// hand the caller an incomplete swamp. A file that reads but does not
+// decompress or parse is still skipped: SaveFile rewrites files in place, so
+// that is a torn write whose content is gone. Subfolders are skipped.
 func (fs *filesystem) GetAllFileContents(folderPath string, excludedFiles ...string) (map[string][][]byte, error) {
 
 	// Validate the folder path
@@ -399,6 +406,10 @@ func (fs *filesystem) GetAllFileContents(folderPath string, excludedFiles ...str
 			continue
 		}
 
+		if fileInfo.IsDir() {
+			continue
+		}
+
 		// Full path to the file
 		filePath := filepath.Join(folderPath, fileInfo.Name())
 
@@ -410,7 +421,7 @@ func (fs *filesystem) GetAllFileContents(folderPath string, excludedFiles ...str
 		file, err := os.Open(filePath)
 		if err != nil {
 			fileLock.Unlock()
-			continue // Skip this file if it can't be opened
+			return nil, fmt.Errorf("open %s: %w", filePath, err)
 		}
 
 		// Read file content
@@ -423,14 +434,13 @@ func (fs *filesystem) GetAllFileContents(folderPath string, excludedFiles ...str
 			}()
 
 			fileLock.Unlock()
-			continue // Skip on read failure
+			return nil, fmt.Errorf("read %s: %w", filePath, err)
 		}
 
-		// Close the file
-		err = file.Close()
-		if err != nil {
-			fileLock.Unlock()
-			continue
+		// Close the file. The content is already read in full, so a close
+		// error does not make it invalid; log it and use the content.
+		if err := file.Close(); err != nil {
+			slog.Error("Error closing file after read", "file", filePath, "error", err.Error())
 		}
 
 		// Release the file lock

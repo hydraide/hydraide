@@ -6,7 +6,9 @@
 package chronicler
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math"
 	"os"
@@ -25,7 +27,12 @@ import (
 
 type Chronicler interface {
 	Write(treasures []treasure.Treasure)
-	Load(indexObj beacon.Beacon)
+	// Load reads the swamp's files into indexObj. It returns an error (wrapping
+	// ErrSwampLoadFailed) when the stored data cannot be read completely and
+	// correctly; the caller must then not serve the swamp, because it would
+	// look empty. After a failed Load the chronicler refuses to write, compact
+	// or destroy, so the files stay untouched for an operator to inspect.
+	Load(indexObj beacon.Beacon) error
 	CreateDirectoryIfNotExists()
 	Destroy()
 	GetSwampAbsPath() string
@@ -60,6 +67,10 @@ type Chronicler interface {
 	RegisterLiveCountFunction(liveCountFunction func() int)
 }
 
+// ErrSwampLoadFailed is wrapped by every error Load returns: the swamp's files
+// exist but cannot be read completely and correctly.
+var ErrSwampLoadFailed = errors.New("swamp files cannot be loaded")
+
 type FileNameEvent struct {
 	TreasureKey string
 	FileName    string
@@ -88,6 +99,10 @@ type chronicler struct {
 	compressorInterface         compressor.Compressor
 	metadataInterface           metadata.Metadata
 	maxDepth                    int
+	// loadErr is set when Load failed. The chronicler then never writes or
+	// deletes the swamp's files: the swamp must not be served, and a swamp
+	// built anyway must not overwrite or remove data it could not read.
+	loadErr error
 }
 
 // New creates new filesystem for a swamp
@@ -163,6 +178,12 @@ func (c *chronicler) Destroy() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.loadErr != nil {
+		slog.Error("refusing to delete swamp files that failed to load",
+			"swamp_name", c.swampName, "path", c.swampDataFolderPath, "load_error", c.loadErr)
+		return
+	}
+
 	if err := c.filesystemInterface.DeleteAllFiles(c.swampDataFolderPath); err != nil {
 		slog.Error("can not delete the swamp directory", "error", err)
 		return
@@ -186,16 +207,26 @@ func (c *chronicler) IsFilesystemInitiated() bool {
 	return c.filesystemInitiated
 }
 
-// Load the whole swamp from the filesystem with all contents and return with it
-func (c *chronicler) Load(indexObj beacon.Beacon) {
+// Load the whole swamp from the filesystem with all contents and return with it.
+//
+// A missing swamp folder is an empty swamp. Any other read error, and a
+// treasure that cannot be decoded, fails the load: a partly loaded swamp would
+// look empty or incomplete, and a later delete could remove the files.
+// GetAllFileContents still skips a chunk file that does not decompress or
+// parse (a torn write of the non-atomic V1 SaveFile, whose content is lost
+// anyway), as before.
+func (c *chronicler) Load(indexObj beacon.Beacon) error {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	contents, err := c.filesystemInterface.GetAllFileContents(c.swampDataFolderPath, metadata.MetaFile)
 	if err != nil {
-		slog.Error("can not read the actual file", "error", err)
-		return
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		c.loadErr = fmt.Errorf("%w: %s: %v", ErrSwampLoadFailed, c.swampDataFolderPath, err)
+		return c.loadErr
 	}
 
 	// iterating over the contents
@@ -207,10 +238,12 @@ func (c *chronicler) Load(indexObj beacon.Beacon) {
 			treasureInterface := treasure.New(c.swampSaveFunction)
 			guardID := treasureInterface.StartTreasureGuard(true, guard.BodyAuthID)
 			errFromByte := treasureInterface.LoadFromByte(guardID, byteTreasure, fileName)
-			if errFromByte != nil {
-				return
-			}
 			treasureInterface.ReleaseTreasureGuard(guardID)
+			if errFromByte != nil {
+				c.loadErr = fmt.Errorf("%w: %s: cannot decode a treasure in %s: %v",
+					ErrSwampLoadFailed, c.swampDataFolderPath, fileName, errFromByte)
+				return c.loadErr
+			}
 			treasures[treasureInterface.GetKey()] = treasureInterface
 
 		}
@@ -219,6 +252,8 @@ func (c *chronicler) Load(indexObj beacon.Beacon) {
 	// add all treasures to the index object
 	indexObj.PushManyFromMap(treasures)
 
+	return nil
+
 }
 
 // Write all Treasures to the filesystem
@@ -226,6 +261,12 @@ func (c *chronicler) Write(treasures []treasure.Treasure) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.loadErr != nil {
+		slog.Error("refusing to write to swamp files that failed to load",
+			"swamp_name", c.swampName, "path", c.swampDataFolderPath, "load_error", c.loadErr)
+		return
+	}
 
 	defer func() {
 		c.modifiedTreasuresForWrite = make(map[string]map[string]treasure.Treasure) // clear the map

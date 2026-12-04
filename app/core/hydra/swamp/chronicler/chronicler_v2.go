@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"encoding/gob"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -101,6 +103,12 @@ type chroniclerV2 struct {
 	// recreating the .hyd file after it has been deleted.
 	// Protected by mu.
 	destroyed bool
+
+	// loadErr is set when Load failed: the file exists but could not be read
+	// completely and correctly. The chronicler then never writes, compacts or
+	// deletes the file, so whatever built a swamp on top of it anyway cannot
+	// damage or remove data it could not read. Protected by mu.
+	loadErr error
 }
 
 // NewV2 creates a new V2 chronicler that uses append-only storage.
@@ -227,6 +235,14 @@ func (c *chroniclerV2) Destroy() {
 
 	c.destroyed = true
 
+	if c.loadErr != nil {
+		slog.Error("refusing to delete a swamp file that failed to load",
+			"path", c.hydFilePath,
+			"swamp_name", c.swampName,
+			"load_error", c.loadErr)
+		return
+	}
+
 	// Remove the .hyd file
 	if err := os.Remove(c.hydFilePath); err != nil && !os.IsNotExist(err) {
 		slog.Error("cannot delete swamp file",
@@ -253,7 +269,33 @@ func (c *chroniclerV2) Destroy() {
 // an inline compaction runs immediately so the swamp starts its session
 // with a clean file. The lock is held the entire time, so this can never
 // race with concurrent Write()/Close() on the same chronicler.
-func (c *chroniclerV2) Load(indexObj beacon.Beacon) {
+//
+// Load fails (returns an error wrapping ErrSwampLoadFailed, loads nothing and
+// leaves the file untouched) when the file exists but cannot be read
+// completely and correctly. A swamp that came up empty instead would answer
+// reads with "no data", and a write plus a delete would empty it and delete
+// the file with all its data. Fatal:
+//   - the file cannot be stat-ed, opened or read (permission, I/O error);
+//   - the file header or the V3 swamp name is invalid or cut short;
+//   - the block walk hits an I/O error;
+//   - the reader had to skip damaged bytes and no live entry is left, unless
+//     the damage is only a torn last block write (see tornTailLocked);
+//   - an entry of a valid block does not decode into a treasure.
+//
+// Recoverable, as before (intentional crash recovery):
+//   - no file, or a file shorter than its header (created right before a
+//     crash; holds no data, the writer recreates it): empty swamp;
+//   - invalid bytes between or after valid blocks (torn block writes) while
+//     live entries remain: the reader skips them and the file is rewritten
+//     from the valid blocks (repairDamagedFileLocked);
+//   - the same with no live entry left, when the only damage is a torn
+//     last block write (all zero bytes, or one block cut short at EOF):
+//     empty swamp, the file is rewritten. A crash during the first write of
+//     a new swamp leaves this.
+//
+// After a failed Load the chronicler refuses Write, ForceCompaction, the
+// Close compaction and Destroy, so nothing can change or delete the file.
+func (c *chroniclerV2) Load(indexObj beacon.Beacon) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -270,37 +312,34 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) {
 	fileInfo, err := os.Stat(c.hydFilePath)
 	if os.IsNotExist(err) {
 		// No data file yet - empty swamp
-		return
+		return nil
+	}
+	if err != nil {
+		return c.failLoadLocked("stat", err)
 	}
 
 	// A file shorter than the file header never got its header written (the
 	// process died right after creating it). It holds no data; the writer
 	// recreates it on the first Write.
-	if err == nil && fileInfo.Size() < v2.FileHeaderSize {
+	if fileInfo.Size() < v2.FileHeaderSize {
 		slog.Warn("swamp file shorter than its header, treating it as empty",
 			"path", c.hydFilePath,
 			"swamp_name", c.swampName,
 			"file_size", fileInfo.Size())
-		return
+		return nil
 	}
 
 	// Open the reader
 	reader, err := v2.NewFileReader(c.hydFilePath)
 	if err != nil {
-		slog.Error("cannot open swamp file for reading",
-			"path", c.hydFilePath,
-			"error", err)
-		return
+		return c.failLoadLocked("open", err)
 	}
 
 	// Load index and get swamp metadata
 	index, swampNameFromFile, err := reader.LoadIndex()
 	if err != nil {
 		reader.Close()
-		slog.Error("cannot load index from swamp file",
-			"path", c.hydFilePath,
-			"error", err)
-		return
+		return c.failLoadLocked("read blocks", err)
 	}
 
 	// Capture header stats while the reader is still open. The header's
@@ -314,6 +353,36 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) {
 	}
 	recovery := reader.RecoveryStats()
 	reader.Close()
+
+	// The reader skipped damage and nothing live is left: the swamp would
+	// come up empty. That is right only when the damage is what a crash
+	// during the last block write leaves behind (nothing else was lost);
+	// otherwise the file is corrupt and its data unreadable.
+	if recovery.Recovered() && len(index) == 0 {
+		if recovery.SkippedRegions > 0 {
+			return c.failLoadLocked("read blocks", fmt.Errorf("no live entry left after skipping %d damaged regions (%d bytes) and %d tail bytes",
+				recovery.SkippedRegions, recovery.SkippedBytes, recovery.TailBytes))
+		}
+		torn, terr := c.tornTailLocked(recovery.ValidEnd)
+		if terr != nil {
+			return c.failLoadLocked("read damaged tail", terr)
+		}
+		if !torn {
+			return c.failLoadLocked("read blocks", fmt.Errorf("no live entry left, %d damaged bytes at offset %d are no torn block write",
+				recovery.TailBytes, recovery.ValidEnd))
+		}
+	}
+
+	// Decode every entry before anything rewrites the file: an entry that
+	// does not decode fails the load, and the file must stay as it was.
+	treasures := make(map[string]treasure.Treasure, len(index))
+	for key, entryData := range index {
+		treasureObj, err := c.decodeTreasure(entryData)
+		if err != nil {
+			return c.failLoadLocked("decode treasure", fmt.Errorf("key %q: %w", key, err))
+		}
+		treasures[key] = treasureObj
+	}
 
 	// Update swamp name from file if not set
 	if swampNameFromFile != "" && c.swampName == "" {
@@ -383,21 +452,6 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) {
 		}
 	}
 
-	// Convert entries to treasures
-	treasures := make(map[string]treasure.Treasure)
-	for key, entryData := range index {
-		// Decode treasure from data
-		treasureObj, err := c.decodeTreasure(entryData)
-		if err != nil {
-			slog.Error("cannot decode treasure",
-				"key", key,
-				"error", err)
-			continue
-		}
-
-		treasures[key] = treasureObj
-	}
-
 	// Push all treasures to the beacon index
 	indexObj.PushManyFromMap(treasures)
 
@@ -405,6 +459,58 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) {
 		"path", c.hydFilePath,
 		"live_entries", liveEntries,
 		"fragmentation", c.lastFragmentation)
+	return nil
+}
+
+// failLoadLocked records a fatal load error and returns it. From then on the
+// chronicler leaves the file alone (see loadErr). Must be called with c.mu held.
+func (c *chroniclerV2) failLoadLocked(step string, err error) error {
+	c.loadErr = fmt.Errorf("%w: %s: %s: %v", ErrSwampLoadFailed, c.hydFilePath, step, err)
+	return c.loadErr
+}
+
+// tornTailLocked reports whether the bytes from validEnd (the end of the last
+// valid block, or the data start when there is none) to EOF are what a crash
+// during a block write leaves behind, so no stored data is lost with them:
+//   - every byte is zero (the file size grew but the data never reached the
+//     disk), or
+//   - they are shorter than a block header, or
+//   - they start with a plausible block header whose block would end past
+//     EOF (the block write was cut short).
+//
+// Anything else, typically a complete block that fails its checksum or bytes
+// that are no block header at all, is corruption of data that was stored.
+// Must be called with c.mu held.
+func (c *chroniclerV2) tornTailLocked(validEnd int64) (bool, error) {
+	f, err := os.Open(c.hydFilePath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.Size() <= validEnd {
+		return true, nil
+	}
+	data := make([]byte, info.Size()-validEnd)
+	if _, err := f.ReadAt(data, validEnd); err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	if allZero(data) {
+		return true, nil
+	}
+	if len(data) < v2.BlockHeaderSize {
+		return true, nil
+	}
+	bh := &v2.BlockHeader{}
+	if err := bh.Deserialize(data[:v2.BlockHeaderSize]); err != nil {
+		return false, nil
+	}
+	plausible := bh.CompressedSize > 0 && bh.UncompressedSize > 0 && bh.EntryCount > 0 && bh.Flags == 0
+	end := int64(v2.BlockHeaderSize) + int64(bh.CompressedSize)
+	return plausible && end > int64(len(data)), nil
 }
 
 // repairDamagedFileLocked rewrites a .hyd file whose block walk had to skip
@@ -474,6 +580,15 @@ func (c *chroniclerV2) Write(treasures []treasure.Treasure) {
 	}
 
 	if len(treasures) == 0 {
+		return
+	}
+
+	if c.loadErr != nil {
+		slog.Error("refusing to write to a swamp file that failed to load",
+			"path", c.hydFilePath,
+			"swamp_name", c.swampName,
+			"treasures", len(treasures),
+			"load_error", c.loadErr)
 		return
 	}
 
@@ -772,6 +887,15 @@ func (c *chroniclerV2) decodeTreasure(data []byte) (treasure.Treasure, error) {
 	return t, nil
 }
 
+func allZero(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // cleanupEmptyFolders removes empty parent folders up to maxDepth levels.
 func (c *chroniclerV2) cleanupEmptyFolders(folderPath string, maxDepth int) {
 	for i := 0; i < maxDepth; i++ {
@@ -800,6 +924,9 @@ func (c *chroniclerV2) GetFragmentation() float64 {
 func (c *chroniclerV2) ForceCompaction() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.loadErr != nil {
+		return c.loadErr
+	}
 	return c.runCompactionLocked()
 }
 
@@ -833,8 +960,11 @@ func (c *chroniclerV2) Close() error {
 
 	// Compaction check runs unconditionally on Close — this is the safety net
 	// for swamps that idle out without enough writes to hit the inline trigger,
-	// or that were only ever loaded in this session.
-	c.maybeCompactInline()
+	// or that were only ever loaded in this session. Never on a file that
+	// failed to load: the compactor would rewrite it from what it can read.
+	if c.loadErr == nil {
+		c.maybeCompactInline()
+	}
 	return nil
 }
 

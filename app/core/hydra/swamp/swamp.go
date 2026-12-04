@@ -1119,10 +1119,35 @@ type FilesystemSettings struct {
 	WriteInterval       time.Duration
 }
 
-// New creates a new swamp object
+// New creates a new swamp object.
+//
+// If the swamp's files cannot be loaded, New logs the error and returns the
+// swamp anyway, empty, with a chronicler that refuses to write or delete the
+// files. Hydra uses Open instead, which refuses such a swamp.
 func New(name name.Name, closeAfterIdle time.Duration, filesystemSettings *FilesystemSettings,
 	swampEventCallback func(event *Event), swampInfoCallback func(info *Info), swampCloseCallback func(n name.Name),
 	metadataInterface metadata.Metadata) Swamp {
+
+	s, _ := newSwamp(name, closeAfterIdle, filesystemSettings, swampEventCallback, swampInfoCallback, swampCloseCallback, metadataInterface, false)
+	return s
+}
+
+// Open creates a new swamp object like New, but returns an error (wrapping
+// chronicler.ErrSwampLoadFailed) and no swamp when the swamp's files exist but
+// cannot be loaded completely and correctly. Such a swamp must never be
+// served: it would look empty, and a write plus a delete would remove its
+// file with all its data. Nothing is started and the files are left as they
+// are.
+func Open(name name.Name, closeAfterIdle time.Duration, filesystemSettings *FilesystemSettings,
+	swampEventCallback func(event *Event), swampInfoCallback func(info *Info), swampCloseCallback func(n name.Name),
+	metadataInterface metadata.Metadata) (Swamp, error) {
+
+	return newSwamp(name, closeAfterIdle, filesystemSettings, swampEventCallback, swampInfoCallback, swampCloseCallback, metadataInterface, true)
+}
+
+func newSwamp(name name.Name, closeAfterIdle time.Duration, filesystemSettings *FilesystemSettings,
+	swampEventCallback func(event *Event), swampInfoCallback func(info *Info), swampCloseCallback func(n name.Name),
+	metadataInterface metadata.Metadata, failOnLoadError bool) (Swamp, error) {
 
 	s := &swamp{
 		name:                name,
@@ -1157,8 +1182,17 @@ func New(name name.Name, closeAfterIdle time.Duration, filesystemSettings *Files
 		// compaction without re-scanning the file. Must be wired before
 		// any Write() — Load() does not need it (it uses its own loaded index).
 		s.chroniclerInterface.RegisterLiveCountFunction(s.beaconKey.Count)
-		// The swamp is Permanent-Type so we need to load the data from the filesystem
-		s.chroniclerInterface.Load(s.beaconKey)
+		// The swamp is Permanent-Type so we need to load the data from the filesystem.
+		// A failed load must never look like an empty swamp.
+		if err := s.chroniclerInterface.Load(s.beaconKey); err != nil {
+			slog.Error("swamp files cannot be loaded; the swamp is not served and its files are left untouched",
+				"swampName", name.Get(),
+				"path", s.chroniclerInterface.GetSwampAbsPath(),
+				"error", err)
+			if failOnLoadError {
+				return nil, err
+			}
+		}
 	}
 
 	s.goRoutineContext, s.goRoutineCancelFunction = context.WithCancel(context.Background())
@@ -1202,7 +1236,7 @@ func New(name name.Name, closeAfterIdle time.Duration, filesystemSettings *Files
 
 	go s.startCloseListener()
 
-	return s
+	return s, nil
 
 }
 

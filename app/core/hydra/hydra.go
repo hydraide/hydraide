@@ -537,7 +537,13 @@ func (h *hydra) SummonSwamp(ctx context.Context, islandID uint64, swampName name
 
 			// The swamp does not exist in memory, so we need to create it.
 			// During creation, other processes trying to access this swamp will still have to wait.
-			swampObject = h.createNewSwamp(islandID, swampName)
+			// A swamp whose files exist but cannot be loaded is refused: it is not
+			// stored in the map (it would look empty to reads, and a write plus a
+			// delete would remove its file), and every summon tries the load again.
+			swampObject, err = h.createNewSwamp(islandID, swampName)
+			if err != nil {
+				return nil, err
+			}
 
 			// Store the swamp in the hydra map, which is a sync.Map.
 			h.swamps.Store(swampName.Get(), swampObject)
@@ -965,8 +971,9 @@ func (h *hydra) closeSwampsInParallel(closeFn func(s swamp.Swamp)) {
 	wg.Wait()
 }
 
-// createNewSwamp creates a new swamp and adds it to the map
-func (h *hydra) createNewSwamp(islandID uint64, swampName name.Name) swamp.Swamp {
+// createNewSwamp creates a new swamp (the caller adds it to the map). It
+// returns an error when the swamp's files exist but cannot be loaded.
+func (h *hydra) createNewSwamp(islandID uint64, swampName name.Name) (swamp.Swamp, error) {
 
 	// get the setting of the swamp
 	swampSettings := h.settingsInterface.GetBySwampName(swampName)
@@ -1002,7 +1009,11 @@ func (h *hydra) createNewSwamp(islandID uint64, swampName name.Name) swamp.Swamp
 	}
 
 	// create the swamp with the filesystem
-	return swamp.New(swampName, swampSettings.GetCloseAfterIdle(), fss, h.eventCallbackFunction, h.infoCallbackFunction, h.closeEventCallbackFunction, metadataInterface)
+	swampObject, err := swamp.Open(swampName, swampSettings.GetCloseAfterIdle(), fss, h.eventCallbackFunction, h.infoCallbackFunction, h.closeEventCallbackFunction, metadataInterface)
+	if err != nil {
+		return nil, fmt.Errorf("summon swamp %s: %w", swampName.Get(), err)
+	}
+	return swampObject, nil
 
 }
 
