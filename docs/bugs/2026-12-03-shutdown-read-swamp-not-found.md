@@ -154,6 +154,10 @@ data as empty while the server was stopping.
   `Set` keeps the keys before that key, a push writes the other keys) the code is `codes.OutOfRange`,
   which the client does not retry, because repeating the call would write those keys a second time;
   the Go SDK reports it as `ErrCodeUnknown`. The message names the key and says what was written.
+  The same holds for a `Set` or `Delete` over several swamps when a later swamp cannot be opened
+  (the server is stopping, or the swamp kept closing) after an earlier swamp was already written:
+  the call now fails with `codes.OutOfRange` and names that swamp, instead of a code the client
+  repeats the whole call on.
 - **An in-memory swamp could lose a write that raced a delete of its last key (pre-existing, at
   least since `v2.1.1` to `v3.19.11`):** the delete removes the emptied swamp. A write that started
   just before could land while it waited for the running calls; until `v3.19.10` the swamp was
@@ -233,7 +237,10 @@ data as empty while the server was stopping.
   int32 or float32 value index failed with "beacon not available". Stored data was never affected;
   only the order (and, for the shift, which keys it took) was wrong. Each value type now has its own
   index, sorted with its own type; a new or changed key is filed in order (a write that keeps the
-  key's value or time leaves the index alone), and the shift works with every value type.
+  key's value or time leaves the index alone), and the shift works with every value type. Every
+  whole-index sort (the build, an insert, the expiration re-file) now reads each key's value or time
+  once and sorts that copy, so a write changing a value during the sort can no longer misplace other
+  keys.
 - **A value index over keys without a value of its type had no order, and the int64 index grew on
   every read (pre-existing, since `2.0.7` to `v3.19.11`):** a key whose value is empty (void: for
   example a zero that an older server lost, see the zero-value fix above, or a write with an empty

@@ -425,9 +425,60 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       beacon reader). Test `TestIndexRefile_ContentTypeChangeRefilesOnce` (int64 -> string on one key of a built
       int64 pair: the change re-files, the next 5 saves sort nothing, the string key sits first ascending and
       last descending). Old code: `saves after the type change was filed re-sorted the indexes 10 times, want 0`.
+      Scope (third review): the change only affects direct users of the treasure API, since nothing under `app/`
+      outside the treasure package calls a `ResetContent*`. The void branch of the re-file (a type change to
+      void: deleted from every index, not added back) is unreachable from the gateway; a void treasure moved
+      by it is in no sorted index (only in the swamp's key map), while a fresh build (or the next load) files the same treasure in the key index,
+      the time indexes of its non-zero times and every value index as a non-matching entry (pre-existing, not
+      changed).
 - [x] 6.31 (review of 6.27, doc only) A per-type value index pair, once built, lives until the swamp closes:
       up to 11 pairs per swamp, each holding every treasure twice, and every insert sorts each built pair.
       Documented at `valueIndex` and in Deviations; no code change.
+- [x] 6.32 (review of 6.28) `Set` set `savedAny` only for a failing key's own answer: once an earlier swamp of the
+      request had saved a key, a later swamp's failure kept its own code, which the SDK client retries
+      (`summonSwampForWrite` "kept closing" and a shutdown are `Unavailable`, an `IsExistSwamp` error is
+      `Internal`), so grpc-go replayed the request and wrote the saved swamps' keys again. The same held for
+      the multi-swamp `Delete` (a later swamp's `checkSwampName` hydra error or summon failure after earlier
+      keys were deleted: the replay reports them `NOT_FOUND` and deletes a key another client re-created in
+      between). Fix: in `Set` every failure after `savedAny` (a swamp-level one through the new
+      `appliedThenFailedStatus`, a key one through `liveTreasureKeepsChangingStatus` as before) is
+      `codes.OutOfRange`; the message names the failing swamp, keeps the original code and message and says
+      what was applied and that the request must not be repeated. `Delete` tracks `deletedAnySwamp` the same
+      way. Also (review T3): `savedAny` is set only when `Save` changed the key (`!= StatusSame`), and
+      `pushedAny` only for a push without error whose `Save` changed the slice, so a request that wrote nothing
+      stays retryable. Note: a treasure's change flags stay set after a save, so `StatusSame` comes only from a
+      treasure loaded from disk and not changed since (a `Set` with a value always reports a change, the
+      setters set the flag unconditionally; pre-existing). Test hook: package variable `summonForWrite`
+      (used by `Set` and `Delete`). Handlers checked: `Set` (fixed), `Delete` (fixed), `Uint32SlicePush`
+      (single swamp, summon before any key; T3 only), `Uint32SliceDelete` (single swamp, summon first, key
+      errors `InvalidArgument`), `PatchTreasures` (single swamp, per-key errors are result statuses),
+      `PatchTreasuresMany`, `ShiftExpiredTreasuresMany`, `ShiftMatchingTreasuresMany`,
+      `PatchExpiredTreasuresMany` (per-entry errors in the response, the RPC itself succeeds), `ShiftByKeys`,
+      `ShiftExpiredTreasures`, `ShiftMatchingTreasures`, `PatchExpiredTreasures` (one swamp; the swamp calls
+      fail only before they apply anything, `CloneAndDeleteTreasuresByKeys` never fails), every `Increment*`
+      (one key, errors `InvalidArgument`), `Destroy` (one swamp, the failing summon is before the destroy),
+      `DestroyBulk` (client stream; per-target failures counted in the response, the only error return is the
+      client's own `Recv` error). Tests `TestGateway_LaterSwampFailure_NoReplayAfterAWrite` (bufconn client
+      with the SDK retry policy; `Set` over swamps A and B with B's summon failing: `OutOfRange`, A summoned
+      once; a `Set` of only B still replayed; the same `Delete`: `OutOfRange`, A summoned once) and
+      `TestGateway_Uint32SlicePush_UnchangedPushIsRetried` (a push of a present value on a reloaded swamp, then
+      a failing key: `ResourceExhausted`). Old code: `Set: max retries exhausted: failed after 5 attempts: ...
+      Unavailable desc = swamp later-swamp-fails/realm/sw-2 kept closing` (the same for `Delete`) and
+      `Uint32SlicePush: ... code = OutOfRange`.
+- [x] 6.33 (review of 6.29) The whole-slice sorts outside `AddAndSort` still read the live treasures per
+      comparison (`sort.Slice`, two treasure locks per comparison) on keys a writer changes in place under only
+      its treasure guard: the build (`buildBeacon` -> `sortBeaconBy` -> `SortByKey*`, `SortByCreationTime*`,
+      `SortByUpdateTime*`, `SortByExpirationTime*`), `ReindexExpiration` and the DESC re-sort at the end of
+      `PatchExpired` (`SortByExpirationTimeDesc`). Fix: those eight methods sort on a snapshot
+      (`sortBySnapshot` -> `beacon.SnapshotSort`, each key read once, stable, the same order `indexOrders`
+      uses) under `b.mu` and still record `sortOrder` (the time-range readers `getTimestampFromTreasure` and
+      `findTimeRangeBounds` depend on it); `ReindexExpiration` sorts with `SnapshotSort` too. No live-comparator
+      sort is left in the beacon package; the methods stay (interface, tests). Tests
+      `swamp.TestBuildBeacon_ReadsEachSortKeyOnce` (key and the three time types, both orders, 200 entries:
+      one read per entry and in order), `beacon.TestReindexExpiration_ReadsEachTimeOnce` (n + k reads, ascending,
+      `sortOrder` kept) and `beacon.TestTimeSorts_RecordTheirOrder` (a guard, passes on the old code). Old code:
+      `the build read the sort keys 3066 times, want 200` and `ReindexExpiration read the expiration times 2174
+      times, want 220`.
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -520,5 +571,7 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.26: a code the SDK does not treat as shutdown and a client can retry | `codes.ResourceExhausted`, no SDK change | `Unavailable` is the shutdown answer (SDK: `ErrCodeConnectionError`), `Internal` reads as a database error; `ResourceExhausted` is in the client retry policy and maps to no shutdown code. A final failure is `ErrCodeUnknown` with the message; a dedicated SDK code would need an SDK release, not worth it for a conflict that needs 1000 consecutive replacements of one key. |
 | 2026-12-04 | 6.27: one value index pair per requested type | As planned; an unknown beacon type now gets an error from `findInValueBeacon` (it used to build the shared pair with a key sort) | A per-type slot needs a valid type; the gateway only passes the proto index types. |
 | 2026-12-04 | 6.28: a retryable code only while nothing was written (review suggested e.g. `Internal`) | `ResourceExhausted` when nothing was saved, `codes.OutOfRange` once a key was saved; no SDK or proto change | `Internal` and `Unknown` are in the SDK retry list; `FailedPrecondition` is "swamp not found" for `Uint32SlicePush`, `NotFound`/`AlreadyExists` mean a key state, `DataLoss` claims corruption, `Aborted` is shutdown. `OutOfRange` has no SDK meaning (`ErrCodeUnknown` + message). Per-key failure reporting would need a proto status; omitting the failed keys from the response would read as success. |
-| 2026-12-04 | 6.29: snapshot sort for `AddAndSort` (and the 6.23 fallback) | Also the `refileInIndex` out-of-order fallback sorts on a snapshot (`SortWith`); `buildBeacon` keeps `sortBeaconBy` (key/time `sort.Slice` with live reads, unstable, pre-existing) | The build runs once under `beaconBuildMu` on a fresh beacon; changing those pre-existing methods was out of scope. |
+| 2026-12-04 | 6.29: snapshot sort for `AddAndSort` (and the 6.23 fallback) | Also the `refileInIndex` out-of-order fallback sorts on a snapshot (`SortWith`); `buildBeacon` keeps `sortBeaconBy` (key/time `sort.Slice` with live reads, unstable, pre-existing; moved to the snapshot sort in 6.33) | The build runs once under `beaconBuildMu` on a fresh beacon; changing those pre-existing methods was out of scope. |
+| 2026-12-04 | 6.32: fix the swamp-level failures of `Set` after a write (review named `Set` and asked to check the other multi-item writes) | Also the multi-swamp `Delete`; `savedAny`/`pushedAny` only on a real change | `Delete` had the same shape (a later swamp failing with a retried code after earlier keys were deleted). The other multi-item handlers either fail only before applying anything or report per-entry errors in a successful response. |
+| 2026-12-04 | 6.33: move the build, `ReindexExpiration` and the `PatchExpired` DESC sort to the snapshot sort (`orderFor(...).sort` / `SortWith` suggested) | The eight key/time `SortBy*` methods sort on a snapshot themselves (`sortBySnapshot`, the same `beacon.SnapshotSort` as `indexOrders`) and keep `sortOrder`; `sortBeaconBy` unchanged | `SortWith` does not set `sortOrder`, and the methods are part of the beacon interface and its tests; changing their bodies moves every caller (build, `PatchExpired`) at once. Removing them would only move the same code. |
 | 2026-12-04 | 6.31: value index pairs are never dropped | Kept as is, documented | Dropping an unused pair needs a usage clock and a rebuild cost on the next read; up to 11 pairs per swamp is the bound (one per value type actually read). A follow-up if a swamp is read by many value types. |
