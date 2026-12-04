@@ -129,6 +129,17 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 - Vigil count can go negative (auto-destroy paths release twice): fixed in 6.3. Still open: `SaveFunction`
   releases the caller's guard on zero write interval swamps.
 - SDK: `Uint32SliceIsValueExist` maps a missing key (InvalidArgument) to `ErrCodeUnknown`.
+- (6.19 side finding, pre-existing) A value index over a swamp that holds a treasure whose content is not of the
+  index type (void, e.g. a zero dropped by a pre-6.16 record, or another type) is not ordered: the int64 sort
+  refuses the whole index, so `buildBeacon` never publishes it, re-pushes every treasure on each read
+  (`PushManyFromMap` appends, the ordered slice grows) and the read returns the unsorted slice (probe: values
+  50, 10 and one void read back as `void, 50, 10` three times); the other comparators return false for such a
+  treasure, which is not a strict weak order, so the whole order can break (float64 probe: `5, 30, void, 10, 20,
+  40, 50`). Fix direction: one rule for a non-matching value (e.g. sort it first/last) in every value comparator,
+  and reset the beacon before a retried build.
+- (6.19 side finding, pre-existing) `SetContentVoid` on a treasure that already holds a value only marks the
+  content changed; the value stays (`Void != false` guard). `SaveFunction`'s `ExpirationTime` re-file runs
+  outside `beaconBuildMu` (same race class as `addTreasureToBeacons` before the lock).
 
 ## Phase 3: verification
 
@@ -268,6 +279,26 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       `sync.Map`s under concurrent readers; fixed, `TestMarkShuttingDown_ClearsSubscribersWhileTheyAreRead`
       fails under -race on the old code) and one lost increment (see "Open for a later release"); seed 7 and
       seed 9 with -race clean after the race fix. Smoke 30/30 clean.
+- [x] 6.19 (pre-existing, since `2.0.7`) The value index went out of order after writes. Causes: (i)
+      `addToValueBeacon` re-sorted with the int64 comparator whatever the index type was; on any other type
+      `SortByValueInt64*` fails before it reorders, so a key inserted after the build stayed at the end in arrival
+      order (int64 was right); (ii) a value change of an existing key (same content type: `Set`, every
+      `Increment*`, patches) was never re-sorted in any index; the beacon holds the object, so the key kept its old
+      position, int64 included; the same held for a changed `ModifiedAt` / `CreatedAt` in the update-time /
+      creation-time index (a key whose `ModifiedAt` was 0 at insert never entered it); (iii) all value types share
+      one beacon pair, and a read with a second value type got the first type's order; (iv) `GetBeacon` knew only
+      int64/float64/string, so `CloneAndDeleteMatchingTreasures` (gateway ShiftMatching, since `v3.17.0`) by a
+      uint8..int32 or float32 index failed with "beacon not available". Fix: one type -> comparator mapping
+      `sortBeaconBy` used by `buildBeacon` and `addToValueBeacon`; the pair records its value type
+      (`valueBeaconType`), a read with another value type re-sorts it under `beaconBuildMu`; `SaveFunction`'s
+      modify branch re-files the treasure (delete + add + sort, `refileChangedSortKeys`, under `beaconBuildMu`)
+      in the value / update-time / creation-time index whose key changed; `GetBeacon` covers every value type.
+      Checked, no comparator mismatch: key, creation/update/expiration-time incremental paths, `PatchExpired`,
+      delete (order-preserving removal). A typed zero (6.16) sorts as 0 in both paths. Tests
+      `TestValueBeacon_{IncrementalMaintenanceKeepsTypeOrder,ZeroValueSortsLikeABuild,ReadWithAnotherValueTypeResorts,
+      ShiftMatchingByEveryValueType}` (every value type, each compared with a fresh build),
+      `TestTimeBeacons_ModifiedTimesAreRefiled`; all fail on the old code except the int64 cases of the zero and
+      shift tests (regression guards).
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -353,3 +384,4 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.11: a close must still finish without data loss | After a refused compaction the chronicler stops inline compaction for the rest of that session (`damageFound`); `ForceCompaction` still tries | Every inline retry would read the whole file and fail the same way on each Write. The file keeps all writes; the next Load refuses the swamp (6.10) and `SalvageFile` is the way back. |
 | 2026-12-04 | 6.17: suspects were the zero-interval try-lock skipping a flush, `SaveFunction` releasing the guard, writes landing during the close drain, the refused file pointer callback, summoners reloading early | The cause was concurrent flushes writing in the wrong order; the flushes now wait for each other instead of skipping | The "try-lock" never skipped anything (it returned only from its closure); skipping would also break the zero-interval promise that `Save` returns with its value on disk. The file pointer callback error stays allow-listed: chronicler v2 sets the file name under the guard before the callback, so nothing depends on it. |
 | 2026-12-04 | 6.18: likely a destroyed instance's folder cleanup running after the next instance's `MkdirAll` | The destroy belonged to a second live instance of the same swamp, created by a broken summon gate; fixed in hydra's summon, plus `ensureWriter` recreating the folder | Destroy and the map removal were already ordered for one instance; only a second, parallel instance could remove the folder under a live one. A writer that cannot write logs loudly instead of retrying (reasons in 6.18). |
+| 2026-12-04 | 6.19: incremental value maintenance uses the build's comparator | Also re-files a value / `ModifiedAt` / `CreatedAt` change of an existing key, re-sorts the shared value pair when a read asks for another value type, and lets `GetBeacon` serve every value type | With the comparator alone the index still went out of order on every update (int64 too), and the recorded type would have kept a stale order for a second value type. Cost: a value update on a swamp whose value index is built now sorts that index (as inserts always did). A treasure whose content is not of the index type (void, other type) sorts the same in both paths, as before: the int64 sort refuses the whole index, the other comparators treat it as equal to every value (not changed, see "Open for a later release"). |

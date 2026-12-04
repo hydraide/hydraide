@@ -213,6 +213,20 @@ data as empty while the server was stopping.
   first such swamp after deleting the stale fields of the earlier ones, and the SDK then returned an
   error and saved none of the profiles. The failing swamp is now reported through the iterator and
   not saved; every other swamp is cleaned up and saved. Needs the SDK patch release.
+- **Reads in value order came back out of order after writes (pre-existing, since the first
+  open-source release `2.0.7` to `v3.19.11`):** a value index (reads ordered by value, for example
+  `CatalogReadMany` with a value index, and the matching shift) is built on the first read and then
+  kept up to date by every write. That upkeep had three gaps. A key inserted after the build was
+  sorted as an int64, so for every other value type (uint8 to uint64, int8 to int32, float32,
+  float64, string) it stayed at the end of the order until the swamp was loaded again. A new value
+  of an existing key (`Set`, every `Increment*`) was never re-sorted, for int64 too, and a changed
+  update or creation time of an existing key left the key at its old place in the update-time or
+  creation-time order (a key that got its first update time after the build was missing from that
+  order). A read with a second value type on the same swamp got the first type's order. In
+  addition, from `v3.17.0` the matching shift by a uint8, uint16, uint32, uint64, int8, int16,
+  int32 or float32 value index failed with "beacon not available". Stored data was never affected;
+  only the order (and, for the shift, which keys it took) was wrong. The upkeep now sorts with the
+  index's own type, re-sorts changed keys, and the shift works with every value type.
 
 ## What users should do
 
