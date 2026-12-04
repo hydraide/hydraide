@@ -577,8 +577,10 @@ func (c *chroniclerV2) Write(treasures []treasure.Treasure) {
 
 	// Ensure we have a writer (lazy initialization)
 	if err := c.ensureWriter(); err != nil {
-		slog.Error("cannot initialize swamp file writer",
+		slog.Error("cannot initialize swamp file writer, the treasures of this flush are not on disk",
 			"path", c.hydFilePath,
+			"swamp_name", c.swampName,
+			"treasures", len(treasures),
 			"error", err)
 		return
 	}
@@ -725,6 +727,17 @@ func (c *chroniclerV2) ensureWriter() error {
 				return rerr
 			}
 			isNewFile = true
+		}
+	}
+
+	if isNewFile {
+		// The folder is created when the swamp is summoned, but a writer
+		// opens lazily, up to a write interval later. Creating the file in a
+		// folder that is gone by then failed with "no such file or
+		// directory" and dropped the whole flush (PLAN 6.18), so make sure
+		// the folder exists right before the file is created.
+		if err := os.MkdirAll(filepath.Dir(c.hydFilePath), os.ModePerm); err != nil {
+			return err
 		}
 	}
 
