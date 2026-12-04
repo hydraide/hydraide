@@ -198,6 +198,21 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       `TestLoadFailure_V2_BitRotWithLiveEntries` (first, middle, last block fail on the old code; a zero region
       in the middle stays recoverable), `TestSalvageFile_*`. No existing test asserted a silent repair of bit
       rot: the `TestRecovery_*` files use orphan headers and cut blocks, which stay torn writes.
+- [x] 6.11 (side finding of 6.10) A rewrite from the skipping block walk never drops damage of stored data:
+      `Compactor.Compact` (also `ForceCompact`, `CompactIfNeeded`, `CompactDirectory`, hydraidectl `compact`,
+      the chronicler's inline/Close compaction and `ForceCompaction`, gateway `CompactSwamp`) and the
+      hydraidectl V2 format migration check every skipped region with `v2.IsTornWrite` (shared
+      `FileReader.NonTornDamage`, also used by `Load` now). A non-torn region aborts before any temp file is
+      written, logs `slog.Error` with path, swamp and region, and returns `v2.ErrNonTornDamage` (`*v2.DamageError`).
+      `ShouldCompact` (compact dry-run) reports it too. Callers: the chronicler logs it, stops inline
+      compaction for that session (`damageFound`) and keeps writing; Close finishes with every write on disk;
+      `ForceCompaction`/`CompactSwamp` return the error (`Internal`); the CLI commands list the file as failed
+      and go on. `CompactFromIndex` callers (Load self-heal, torn-write repair, `SalvageFile`) already work from
+      a checked index. Tests `v2.TestCompact_RefusesBitRot` (Compact, ForceCompact, CompactIfNeeded),
+      `v2.TestCompactDirectory_DamagedFileReportedOthersCompacted`, `TestForceCompaction_RefusesBitRot`,
+      `TestInlineCompaction_RefusesBitRotKeepsWrites`, `cmd.TestMigrateFileV2Format_RefusesBitRot`,
+      `cmd.TestCompactSwamp_RefusesBitRot` (all fail on the old code); torn-tail guards
+      `v2.TestCompact_TornTailStillCompacts`, `cmd.TestMigrateFileV2Format_TornTailStillMigrates`.
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -229,3 +244,5 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.9 (ii): a file cut inside its V3 swamp name is recoverable | Only when the header records no block and no entry (as `createNewFile` writes it), the name length matches the expected name, and the name bytes present are zero or a prefix of it | A file that was closed with blocks and then truncated into its name is not that crash and stays fatal (`fatal: cut inside the swamp name` unchanged). |
 | 2026-12-04 | 6.10: only a torn tail may still be repaired | Damaged regions in the middle are classified with the same torn-write rules (`DamagedRegion` in `RecoveryStats`); a torn region in the middle is still skipped and the file rewritten | A crash mid-append followed by later sessions appending leaves exactly that (the shape the v3.19.9 resync was built for); refusing it would lock swamps whose dropped bytes never held stored data. A complete block with a bad checksum, in the middle or at the tail, is fatal. |
 | 2026-12-04 | 6.10: `SalvageFile` in the chronicler v2 package | `v2.SalvageFile(path, maxBlockSize)` in `chronicler/v2` (the storage-format package) | It needs only the reader, the region rules and `CompactFromIndex`, no chronicler state; a hydraidectl command can call it without a chronicler. |
+| 2026-12-04 | 6.11: every rewrite path applies the Load rule | The V1 to V2 migrator is not changed | It writes a new V2 file from V1 data and only reads it back to verify the keys; it never rewrites a V2 file from the skipping walk. The read-only walkers (explorer scanner, hydraidectl inspect/stats) do not rewrite either. |
+| 2026-12-04 | 6.11: a close must still finish without data loss | After a refused compaction the chronicler stops inline compaction for the rest of that session (`damageFound`); `ForceCompaction` still tries | Every inline retry would read the whole file and fail the same way on each Write. The file keeps all writes; the next Load refuses the swamp (6.10) and `SalvageFile` is the way back. |

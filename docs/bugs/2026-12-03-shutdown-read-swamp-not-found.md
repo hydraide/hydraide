@@ -137,6 +137,14 @@ data as empty while the server was stopping.
   leaves behind (zeros, a cut block, a block header whose body never reached the disk) are still
   dropped. An operator can recover a refused swamp deliberately with `v2.SalvageFile`, which keeps
   a backup and lists what it dropped; nothing runs it automatically.
+- **Compaction dropped a damaged stored block silently (pre-existing, `v3.19.9` to `v3.19.11`;
+  earlier versions not checked):**
+  the compaction on close, `CompactSwamp`, `hydraidectl compact` and the V2 format migration
+  rewrote a file from the blocks they could read and skipped a block that failed its checksum,
+  so older values or deleted keys could come back. They now refuse to rewrite such a file: it
+  stays as it is, the server logs the damaged region, `CompactSwamp` fails with `Internal`, and
+  the hydraidectl commands list the file as failed and continue with the others. Writes keep
+  working until the next load, which refuses the swamp.
 - **Two crash leftovers locked a swamp for good (in the `v3.19.12` load fix above, unreleased):** a
   first block whose header reached the disk with a zero-filled body (power loss on XFS/ext4), and a
   new file cut between its header and its swamp name. Both hold no data and now load as an empty
