@@ -176,6 +176,19 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
       no hang, no empty swamp file left after an emptying delete.
 - [ ] 6.6 Independent review of the phase 6 diff; full test round; bug doc + release note.
+- [x] 6.12 (found by 6.5, pre-existing) A summon racing hydra `GracefulStop` must not leave a swamp open after the
+      stop returns. `SummonSwamp` checked the shutdown flag only at its start; a summon that passed it created and
+      stored its swamp after the stop's close pass, so the stop returned with it open and its acknowledged buffered
+      writes and `ShiftByKeys` deletes were never flushed (repro: 13 lost writes, 9 of 200 stops with a swamp left
+      open). Done: a creation registers under `creationMu` only while the flag is not set (`beginSwampCreation`) and
+      ends after the swamp is in the map; GracefulStop, after setting the flag, waits for the registered creations
+      in a second closer (inside the same budget) and closes their swamps. Tests
+      `hydra.TestSummonRacingGracefulStop_RefusedAfterShutdown`, `..._CreationInFlightIsClosed` (test hooks,
+      deterministic), gateway `TestGateway_Stress_WriteRacingGracefulStopIsPersisted` un-skipped; the soak treats a
+      swamp left open after a racing stop as a violation.
+- [x] 6.13 (found by 6.5, pre-existing) Data race: `MarkShuttingDown` assigned new `sync.Map` values to
+      `eventSubscribers` / `infoSubscribers` while summons, callbacks and subscribe calls read them. Done: the maps
+      are cleared in place (`sync.Map.Clear`). Test `hydra.TestMarkShuttingDown_NoRaceWithSubscriberReads` (-race).
 
 ## Deviations
 
@@ -197,3 +210,5 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.2: test a write holding a vigil across an idle eviction | Covered by the 6.3 test `TestIdleClose_ExtraReleaseDoesNotHideLiveWriter` | The idle eviction decides only with no active vigil, under the `closeMutex` that `summonSwampForWrite`'s `IsClosing` check also takes, so a correctly counted writer can never hold a vigil across it. The only way across is a hidden vigil (negative count), which 6.3 fixes. |
 | 2026-12-04 | 6.3: every BeginVigil has exactly one CeaseVigil | Ownership model: the swamp never touches the caller's vigil; `DeleteTreasure` and `CloneAndDelete*` no longer destroy an emptied swamp, the caller does it after its release (`DestroyIfEmpty`). A direct swamp user that skips it leaves no file either: the next close of an instance a delete emptied destroys it. Existing swamp/hydra tests that relied on the in-swamp auto-destroy now call `CeaseVigil` + `DestroyIfEmpty` like the gateway | Destroying needs every vigil gone, so it cannot run inside a call whose caller holds a vigil; an idempotent per-call token would need an interface change to pass it into the swamp. The gateway outcome (destroyed when empty, closed with a flush when a write raced in) is unchanged. |
 | 2026-12-04 | 6.3: test that the old code hides a live writer | The extra release is made directly in the test (vigil and swamp level) | Since 1b.2 (`DestroyIfEmpty` waits for the teardown before returning), the handler's second release lands only on a torn-down instance, so through the gateway the negative count could no longer hide a live writer on v3.19.11; before v3.19.11 a second `Destroy` returned at once and the extra release could drop a live writer's vigil. The per-path gateway test fails on the old code for the shift paths (count -1); `Delete` and `Uint32SliceDelete` already released once and pass on the old code too (regression guards). |
+| 2026-12-04 | 6.12: re-check the flag after creation, or wait for creations | Both halves: a creation that starts after the flag is refused (`ErrorHydraIsShuttingDown`, gateway `Unavailable`), one that registered before the flag finishes and is closed by a second GracefulStop closer (`swamp-closing-after-creations`), which runs only when a creation was in flight | Refusing alone leaves a creation that already passed the check; waiting before the first close pass would delay every swamp's close behind a slow load. A swamp handed out from the in-flight creation is safe for writes: the write path takes its vigil and re-checks `IsClosing`, and the close waits for the vigil until the vigil deadline. Test hooks `afterShutdownCheck` / `duringSwampCreation` (nil in production) make the race deterministic, like 1b.7. |
+| 2026-12-04 | 6.13: Range+Delete or an atomic pointer | `sync.Map.Clear` (Go 1.23+) | Same effect as the reset, concurrency-safe, no type change for the readers. |

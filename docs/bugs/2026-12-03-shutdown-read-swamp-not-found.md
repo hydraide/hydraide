@@ -126,6 +126,18 @@ data as empty while the server was stopping.
   reached an instance that was already torn down. Each call now releases its mark exactly once (the
   handler destroys the emptied swamp after its release), and the count never goes below zero; a
   release without a matching start is logged with a stack trace.
+- **A swamp opened while the server stopped stayed open, its writes were never saved (pre-existing,
+  at least since `v2.1.1` to `v3.19.11`):** a call checked the shutdown flag only when it started.
+  A call that passed that check just before the stop began and opened its swamp after the stop's
+  close pass left the swamp open when the stop returned. Writes acknowledged into it within the
+  write interval, and keys removed from it by `ShiftByKeys`, were never flushed: after the restart
+  the writes were missing and the removed keys were back. Opening a swamp is now refused once the
+  stop has begun (`codes.Unavailable`, the SDK retries), and the stop waits for every swamp that
+  was already being opened and closes it with a flush, inside the same shutdown budget.
+- **Data race when the server stop began (pre-existing, at least since `v2.1.1` in the swamp
+  shutdown, since `v3.12.0` at the start of the server stop, to `v3.19.11`):** dropping the event
+  and info subscribers replaced the subscriber maps while running calls read them. The maps are
+  now cleared in place.
 
 ## What users should do
 
