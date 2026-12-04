@@ -157,7 +157,7 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       across a close is not lost.
 - [ ] 6.3 Vigil accounting: no double `CeaseVigil` (auto-destroy paths release inside the swamp and again in the
       handler), count can never go negative; a negative count could hide a live writer from a destroy. Test.
-- [ ] 6.4 Go SDK: `Uint32SliceIsValueExist` maps `InvalidArgument` (missing key) like `Uint32SliceSize` does;
+- [x] 6.4 Go SDK: `Uint32SliceIsValueExist` maps `InvalidArgument` (missing key) like `Uint32SliceSize` does;
       audit every SDK call's status-code switch for the same gaps (Unavailable/Internal/FailedPrecondition/
       InvalidArgument) and fix them. Tests.
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
