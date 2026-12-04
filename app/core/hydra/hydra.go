@@ -356,6 +356,11 @@ type hydra struct {
 	// creation registered and before the swamp is built.
 	afterShutdownCheck  func()
 	duringSwampCreation func()
+	// afterFirstClosePass runs when GracefulStop's first close pass
+	// finished, beforeCreationsClosePass in its second closer before it
+	// waits for the racing creations.
+	afterFirstClosePass      func()
+	beforeCreationsClosePass func()
 
 	// interfaces
 	elysiumInterface  safeops.Safeops
@@ -591,20 +596,27 @@ func (h *hydra) SummonSwamp(ctx context.Context, islandID uint64, swampName name
 			if !h.beginSwampCreation() {
 				return nil, errors.New(ErrorHydraIsShuttingDown)
 			}
-			if h.duringSwampCreation != nil {
-				h.duringSwampCreation()
-			}
-			swampObject, err = h.createNewSwamp(islandID, swampName)
+			swampObject, err = func() (swamp.Swamp, error) {
+				// Deferred, so a panic in the creation (recovered by the
+				// gateway) ends it too: a creation left open kept every later
+				// GracefulStop waiting for it until the budget ran out. It
+				// runs after the Store below, so GracefulStop's close pass
+				// after creations.Wait sees this swamp.
+				defer h.endSwampCreation()
+				if h.duringSwampCreation != nil {
+					h.duringSwampCreation()
+				}
+				created, createErr := h.createNewSwamp(islandID, swampName)
+				if createErr != nil {
+					return nil, createErr
+				}
+				// Store the swamp in the hydra map, which is a sync.Map.
+				h.swamps.Store(swampName.Get(), created)
+				return created, nil
+			}()
 			if err != nil {
-				h.endSwampCreation()
 				return nil, err
 			}
-
-			// Store the swamp in the hydra map, which is a sync.Map. The
-			// creation ends only after the store, so GracefulStop's close
-			// pass after creations.Wait sees this swamp.
-			h.swamps.Store(swampName.Get(), swampObject)
-			h.endSwampCreation()
 
 			// start sending events to the subscribers if there are any clients subscribed to the events
 			if h.hasEventSubscriber(swampName) {
@@ -859,21 +871,17 @@ func (h *hydra) endSwampCreation() {
 	h.creations.Done()
 }
 
-// waitForSwampCreations returns when every swamp creation that passed
-// beginSwampCreation has finished, and reports whether any was still running
-// when it was called. Call it only after shuttingDown is set: reading the
-// count under creationMu orders this call after every beginSwampCreation that
-// registered and before every later one, which sees the flag and refuses. So
-// no Add can follow and the WaitGroup is never reused across a Wait.
-func (h *hydra) waitForSwampCreations() bool {
+// swampCreationsInFlight returns how many swamp creations that passed
+// beginSwampCreation have not finished yet. Call it only after shuttingDown is
+// set: reading the count under creationMu orders this call after every
+// beginSwampCreation that registered and before every later one, which sees
+// the flag and refuses. So the count can only fall from here, no Add can
+// follow, and the WaitGroup is never reused across a Wait. A 0 means every
+// creation has already stored its swamp (or failed).
+func (h *hydra) swampCreationsInFlight() int32 {
 	h.creationMu.Lock()
-	inFlight := atomic.LoadInt32(&h.creationsInFlight)
-	h.creationMu.Unlock()
-	if inFlight == 0 {
-		return false
-	}
-	h.creations.Wait()
-	return true
+	defer h.creationMu.Unlock()
+	return atomic.LoadInt32(&h.creationsInFlight)
 }
 
 const (
@@ -943,26 +951,40 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval, vigilW
 	start := time.Now()
 	vigilDeadline := start.Add(vigilWait)
 
-	// closersWG tracks every goroutine that closes or writes swamps, so we
-	// never return while one of them is still in the middle of a flush, even
-	// if its swamp has already left the swamps map.
+	// A summon that passed the shutdown check before the flag flipped may
+	// still be building its swamp, which the first close pass does not see.
+	// The count is taken here, before that pass starts: a creation counted
+	// in it is closed by the pass after creations.Wait below, and one that
+	// is not counted had already stored its swamp, which the first pass then
+	// finds. (Read later, in the second closer, a creation that stored its
+	// swamp after the first pass's snapshot and ended before the read was
+	// missed by both passes and left to the force pass.)
+	racingCreations := h.swampCreationsInFlight()
+
+	// closersWG tracks the two close passes, so we never return while one of
+	// them is still in the middle of a flush, even if its swamp has already
+	// left the swamps map.
 	var closersWG sync.WaitGroup
 	closersWG.Add(2)
 	panichandler.SafeGo("swamp-closing", func() {
 		defer closersWG.Done()
 		h.tryToCloseAllSwamps(vigilDeadline)
+		if h.afterFirstClosePass != nil {
+			h.afterFirstClosePass()
+		}
 	})
-	// A summon that passed the shutdown check before the flag flipped may
-	// still be building its swamp, which the pass above does not see. Wait
-	// for those creations (bounded by the budget loop below like every
-	// closer) and close what they stored. A swamp the first pass is already
-	// closing returns from Close at once (Close is idempotent). With no
-	// creation in flight this pass does nothing. Without it, GracefulStop
-	// returned with such a swamp open and its acknowledged buffered writes
-	// and deletes were never flushed.
+	// Wait for the racing creations (bounded by the budget loop below like
+	// every closer) and close what they stored. A swamp the first pass is
+	// already closing returns from Close at once (Close is idempotent).
+	// Without this pass GracefulStop returned with such a swamp open and its
+	// acknowledged buffered writes and deletes were never flushed.
 	panichandler.SafeGo("swamp-closing-after-creations", func() {
 		defer closersWG.Done()
-		if h.waitForSwampCreations() {
+		if h.beforeCreationsClosePass != nil {
+			h.beforeCreationsClosePass()
+		}
+		if racingCreations > 0 {
+			h.creations.Wait()
 			slog.Info("swamp creations that raced the shutdown finished, closing their swamps")
 			h.tryToCloseAllSwamps(vigilDeadline)
 		}
@@ -972,6 +994,12 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval, vigilW
 		closersWG.Wait()
 		close(closersDone)
 	})
+	// The force pass has its own done channel: started after the two passes
+	// may already have finished, an Add on closersWG could follow its count
+	// reaching zero (a WaitGroup reused while its Wait may not have
+	// returned), and closersDone, already closed, would let GracefulStop
+	// return in the middle of the force pass's flushes.
+	var forceDone chan struct{}
 
 	slog.Info("waiting for graceful stop", "budget", budget)
 
@@ -979,12 +1007,7 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval, vigilW
 	for {
 
 		openedSwamps := h.CountActiveSwamps()
-		closersFinished := false
-		select {
-		case <-closersDone:
-			closersFinished = true
-		default:
-		}
+		closersFinished := isClosed(closersDone) && (forceDone == nil || isClosed(forceDone))
 
 		if openedSwamps == 0 && closersFinished {
 			slog.Info("all swamps are gracefully closed, hydra is shutting down",
@@ -1015,22 +1038,35 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval, vigilW
 			slog.Error("can not close all swamps in time, force close the remaining swamps",
 				"after", forceCloseAfter,
 				"openSwamps", openedSwamps)
-			// Started before closersDone can fire: closersWG still holds the
-			// first closer, so Add here never races Wait reaching zero.
-			closersWG.Add(1)
+			done := make(chan struct{})
+			forceDone = done
 			panichandler.SafeGo("force-close-swamps", func() {
-				defer closersWG.Done()
+				defer close(done)
 				h.forceCloseRemainingSwamps(vigilDeadline)
 			})
 		}
 
 		// Sleep until the next poll, but wake up as soon as the closers finish.
+		wake := closersDone
+		if isClosed(closersDone) && forceDone != nil {
+			wake = forceDone
+		}
 		select {
-		case <-closersDone:
+		case <-wake:
 		case <-time.After(pollInterval):
 		}
 	}
 
+}
+
+// isClosed reports whether ch is closed, without blocking.
+func isClosed(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // forceCloseRemainingSwamps calls Close on every swamp that is still open.

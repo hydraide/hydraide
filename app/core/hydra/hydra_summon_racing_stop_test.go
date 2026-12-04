@@ -200,3 +200,92 @@ func TestMarkShuttingDown_NoRaceWithSubscriberReads(t *testing.T) {
 		t.Fatal("subscribe after MarkShuttingDown must be refused")
 	}
 }
+
+// TestSummonRacingGracefulStop_PanickingCreationEnds (6.24): a creation that
+// panicked (the gateway recovers the panic) never ended, so every later
+// GracefulStop waited for it until the budget ran out.
+func TestSummonRacingGracefulStop_PanickingCreationEnds(t *testing.T) {
+	hi, _ := newHydraForDataLoss(t, t.TempDir(), 3600)
+	h := hi.(*hydra)
+	swampName := name.New().Sanctuary(dataLossHydraSanctuary).Realm("r").Swamp("creation-panics")
+
+	var once atomic.Bool
+	h.duringSwampCreation = func() {
+		if once.CompareAndSwap(false, true) {
+			panic("swamp creation failed")
+		}
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the creation did not panic")
+			}
+		}()
+		_, _ = h.SummonSwamp(context.Background(), 10, swampName)
+	}()
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		h.gracefulStopWithin(30*time.Second, 30*time.Second, 5*time.Millisecond, time.Second)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GracefulStop is waiting for a swamp creation that panicked")
+	}
+}
+
+// TestSummonRacingGracefulStop_CreationEndingBeforeSecondPassIsClosed (6.25):
+// a creation that passed the shutdown check stores its swamp after the first
+// close pass took its snapshot and ends before the second closer looked at
+// the in-flight count. The second closer read 0 and closed nothing, so the
+// swamp stayed open until the force pass. GracefulStop must close it in the
+// normal passes, long before the force pass.
+func TestSummonRacingGracefulStop_CreationEndingBeforeSecondPassIsClosed(t *testing.T) {
+	hi, _ := newHydraForDataLoss(t, t.TempDir(), 3600)
+	h := hi.(*hydra)
+	swampName := name.New().Sanctuary(dataLossHydraSanctuary).Realm("r").Swamp("creation-ends-early")
+
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	var once atomic.Bool
+	h.duringSwampCreation = func() {
+		if once.CompareAndSwap(false, true) {
+			close(reached)
+			<-release
+		}
+	}
+	summoned := make(chan error, 1)
+	go func() {
+		_, err := h.SummonSwamp(context.Background(), 10, swampName)
+		summoned <- err
+	}()
+	<-reached
+
+	firstPassDone := make(chan struct{})
+	h.afterFirstClosePass = func() { close(firstPassDone) }
+	var summonErr error
+	h.beforeCreationsClosePass = func() {
+		<-firstPassDone
+		close(release)
+		summonErr = <-summoned
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		h.gracefulStopWithin(60*time.Second, 30*time.Second, 5*time.Millisecond, time.Second)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("GracefulStop left the swamp of a finished creation to the force pass (open: %v)", h.ListActiveSwamps())
+	}
+	if summonErr != nil {
+		t.Fatalf("summon that passed the creation check failed: %v", summonErr)
+	}
+	if n := h.CountActiveSwamps(); n != 0 {
+		t.Fatalf("%d swamp(s) open after GracefulStop returned: %v", n, h.ListActiveSwamps())
+	}
+}
