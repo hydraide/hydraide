@@ -181,19 +181,21 @@ func (s *swamp) PatchFields(key string, ops []msgpackpatch.Op, condition *msgpac
 		}
 	}
 
-	// Get-or-create the treasure outside the guard, then decide new-vs-existing inside the
-	// guard. Without the in-guard re-check, a concurrent goroutine that finishes its create+
-	// patch in the window between the early beaconKey.Get and CreateTreasure would let this
-	// caller silently overwrite the patched body with the seed.
-	treasureObj := s.beaconKey.Get(key)
-	createdNew := false
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
-		createdNew = true
+	// Get-or-create the treasure, then decide new-vs-existing inside the guard. Without the
+	// in-guard re-check, a concurrent goroutine that finishes its create+patch before this
+	// caller gets the guard would let this caller silently overwrite the patched body with
+	// the seed. GuardLiveTreasure also makes sure the guarded object is still the live one:
+	// after a delete plus a re-create of the key while this call waited, patching the
+	// detached object would report KeyNotFound for an existing key or lose the patch.
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return PatchFieldsResult{Status: PatchStatusInternalError, Error: err.Error()}, nil
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
+
+	// Under the guard the live object is either in the key beacon or the in-flight one
+	// from CreateTreasure (not saved yet).
+	createdNew := s.beaconKey.Get(key) != treasureObj
 
 	saved := false
 	defer func() {

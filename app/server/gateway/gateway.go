@@ -305,9 +305,14 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 				// anonymous function to handle the treasure
 				func() {
 
-					// create the treasure and start the guard
-					treasureInterface := swampInterface.CreateTreasure(item.Key)
-					guardID := treasureInterface.StartTreasureGuard(true)
+					// get or create the live treasure and start its guard;
+					// writing into an object that a racing delete detached
+					// while this call waited would lose the value
+					treasureInterface, guardID, err := swamp.GuardLiveTreasure(swampInterface, item.Key)
+					if err != nil {
+						internalError = status.Error(codes.Aborted, err.Error())
+						return
+					}
 					defer treasureInterface.ReleaseTreasureGuard(guardID)
 
 					// set the content type and content
@@ -325,6 +330,10 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 					})
 
 				}()
+
+				if internalError != nil {
+					return
+				}
 
 			}
 
@@ -1905,14 +1914,22 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 	defer releaseVigil()
 
 	var errorsWhilePush []string
+	var abortedPush error
 
 	for _, pair := range in.KeySlicePairs {
 
 		func() {
 
-			treasureObj := swampObj.CreateTreasure(pair.GetKey())
-
-			guardID := treasureObj.StartTreasureGuard(true)
+			// The live treasure with its guard held. A plain CreateTreasure
+			// plus guard could hand back an object that a racing emptying
+			// Uint32SliceDelete detached while this call waited; another
+			// push then re-creates the key with a new object, and the values
+			// pushed into the detached one are lost.
+			treasureObj, guardID, err := swamp.GuardLiveTreasure(swampObj, pair.GetKey())
+			if err != nil {
+				abortedPush = err
+				return
+			}
 			defer treasureObj.ReleaseTreasureGuard(guardID)
 
 			if err := treasureObj.Uint32SlicePush(pair.GetValues()); err != nil {
@@ -1923,6 +1940,10 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 
 		}()
 
+	}
+
+	if abortedPush != nil {
+		return nil, status.Error(codes.Aborted, abortedPush.Error())
 	}
 
 	if len(errorsWhilePush) > 0 {

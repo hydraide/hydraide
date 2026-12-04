@@ -1390,18 +1390,18 @@ func (s *swamp) createMetaForIncrementResponse(treasureObj treasure.Treasure) *I
 
 func (s *swamp) IncrementUint8(key string, i uint8, condition *IncrementUInt8Condition, metadataRequestIfNotExist *IncrementMetadataRequest, metadataRequestIfExist *IncrementMetadataRequest) (newValue uint8, incremented bool, metadataResponse *IncrementMetadataResponse, err error) {
 
-	// get-or-create the treasure for this key
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
-	}
-
-	// acquire the guard before inspecting or mutating the treasure. The existence/type check
-	// must happen inside the guard: there is a TOCTOU window between beaconKey.Get and
-	// CreateTreasure where another goroutine can publish the treasure into the beacon. Without
-	// the in-guard re-check, the "new treasure" branch would call SetContentXxx(0) on a treasure
+	// get-or-create the treasure for this key and acquire its guard before inspecting or
+	// mutating it. The existence/type check must happen inside the guard: another goroutine
+	// can publish the treasure into the beacon before the guard is taken. Without the
+	// in-guard re-check, the "new treasure" branch would call SetContentXxx(0) on a treasure
 	// that already holds a value, silently resetting the counter and corrupting return values.
-	guardID := treasureObj.StartTreasureGuard(true)
+	// GuardLiveTreasure also makes sure the guarded object is still the live one: a delete
+	// plus a re-create of the key while this call waited would otherwise make the increment
+	// start from the detached object and be lost.
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
+	}
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1470,12 +1470,10 @@ func (s *swamp) IncrementUint16(key string, i uint16, condition *IncrementUInt16
 
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1543,12 +1541,10 @@ func (s *swamp) IncrementUint32(key string, i uint32, condition *IncrementUInt32
 
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1615,12 +1611,10 @@ func (s *swamp) IncrementUint32(key string, i uint32, condition *IncrementUInt32
 func (s *swamp) IncrementUint64(key string, i uint64, condition *IncrementUInt64Condition, metadataRequestIfNotExist *IncrementMetadataRequest, metadataRequestIfExist *IncrementMetadataRequest) (newValue uint64, incremented bool, metadataResponse *IncrementMetadataResponse, err error) {
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1687,12 +1681,10 @@ func (s *swamp) IncrementInt8(key string, i int8, condition *IncrementInt8Condit
 
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1759,12 +1751,10 @@ func (s *swamp) IncrementInt8(key string, i int8, condition *IncrementInt8Condit
 func (s *swamp) IncrementInt16(key string, i int16, condition *IncrementInt16Condition, metadataRequestIfNotExist *IncrementMetadataRequest, metadataRequestIfExist *IncrementMetadataRequest) (newValue int16, incremented bool, metadataResponse *IncrementMetadataResponse, err error) {
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1831,12 +1821,10 @@ func (s *swamp) IncrementInt32(key string, i int32, condition *IncrementInt32Con
 
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1904,12 +1892,10 @@ func (s *swamp) IncrementInt64(key string, i int64, condition *IncrementInt64Con
 
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -1988,12 +1974,10 @@ func (s *swamp) IncrementFloat32(key string, f float32, condition *IncrementFloa
 
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -2063,12 +2047,10 @@ func (s *swamp) IncrementFloat64(key string, f float64, condition *IncrementFloa
 
 	// get-or-create the treasure for this key. See IncrementUint8 for the rationale behind the
 	// in-guard re-check that follows.
-	treasureObj := s.beaconKey.Get(key)
-	if treasureObj == nil {
-		treasureObj = s.CreateTreasure(key)
+	treasureObj, guardID, err := GuardLiveTreasure(s, key)
+	if err != nil {
+		return 0, false, nil, err
 	}
-
-	guardID := treasureObj.StartTreasureGuard(true)
 	defer treasureObj.ReleaseTreasureGuard(guardID)
 
 	switch treasureObj.GetContentType() {
@@ -2231,6 +2213,50 @@ func (s *swamp) CreateTreasure(key string) treasure.Treasure {
 	s.creatingTreasures.Store(key, t)
 
 	return t
+}
+
+// liveTreasureMaxAttempts bounds GuardLiveTreasure. A retry happens only when
+// a delete and a re-create of the same key both completed while the caller
+// waited for the guard, so even a hot key needs only a few.
+const liveTreasureMaxAttempts = 1000
+
+// ErrLiveTreasureKeepsChanging is returned by GuardLiveTreasure when the key's
+// treasure was replaced on every attempt. Nothing was written; the caller may
+// retry the whole operation.
+var ErrLiveTreasureKeepsChanging = errors.New("the treasure of the key was replaced on every attempt while waiting for its guard, nothing written")
+
+// TreasureCreator is the part of Swamp that GuardLiveTreasure needs.
+type TreasureCreator interface {
+	CreateTreasure(key string) treasure.Treasure
+}
+
+// GuardLiveTreasure returns the live treasure of key (an in-flight one from
+// CreateTreasure when the key does not exist yet) with its guard held. The
+// caller modifies and saves it under guardID and releases the guard.
+//
+// Taking a treasure from CreateTreasure and then waiting for its guard is not
+// enough on its own: while the caller waits, a delete can detach the object
+// from the swamp and another writer can re-create the key with a new object.
+// A write into the detached object is lost (its Save finds the key taken by
+// the new object and never puts the value into the live treasure), and a
+// read-modify-write such as a slice push or an increment would start from the
+// detached object's cleared content. So once the guard is held this checks
+// that CreateTreasure still returns the same object and starts over with the
+// live one otherwise. A detached object never passes the check (it is neither
+// in the key beacon nor in-flight), and while the guard is held the live
+// object cannot be detached (every delete takes the guard), so the check stays
+// true until the caller releases it.
+func GuardLiveTreasure(s TreasureCreator, key string) (treasure.Treasure, guard.ID, error) {
+	for attempt := 0; attempt < liveTreasureMaxAttempts; attempt++ {
+		treasureObj := s.CreateTreasure(key)
+		guardID := treasureObj.StartTreasureGuard(true)
+		if s.CreateTreasure(key) == treasureObj {
+			return treasureObj, guardID, nil
+		}
+		// the object was detached while this call waited: retry with the live one
+		treasureObj.ReleaseTreasureGuard(guardID)
+	}
+	return nil, 0, ErrLiveTreasureKeepsChanging
 }
 
 func (s *swamp) SaveFunction(t treasure.Treasure, guardID guard.ID) treasure.TreasureStatus {
