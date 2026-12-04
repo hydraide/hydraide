@@ -311,6 +311,12 @@ func migrateFileV2Format(filePath string) (int64, int64, bool, error) {
 		reader.Close()
 		return oldSize, 0, true, err
 	}
+	// A damaged stored block would be dropped silently by the rewrite: the
+	// file is reported failed and left as it is.
+	if err := v2.RefuseRewriteOnDamage("format migration", reader, swampName); err != nil {
+		reader.Close()
+		return oldSize, 0, true, err
+	}
 	reader.Close()
 
 	if swampName == "" {

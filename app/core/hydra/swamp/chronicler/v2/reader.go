@@ -2,6 +2,7 @@ package v2
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 )
@@ -188,6 +189,68 @@ func IsTornWrite(data []byte) bool {
 		return true
 	}
 	return allZeroBytes(data[BlockHeaderSize:])
+}
+
+// ErrNonTornDamage marks damage of stored data (see IsTornWrite) found by a
+// block walk. Load refuses such a file and every rewrite (compaction, format
+// migration) aborts on it, so the damaged block is never dropped silently;
+// only SalvageFile drops it, on an operator's explicit decision.
+var ErrNonTornDamage = errors.New("damaged stored block (no torn write)")
+
+// DamageError reports the first damaged region of a file that is no torn
+// write. It matches ErrNonTornDamage with errors.Is.
+type DamageError struct {
+	Path   string
+	Region DamagedRegion
+	Tail   bool
+}
+
+func (e *DamageError) Error() string {
+	where := "region"
+	if e.Tail {
+		where = "tail"
+	}
+	return fmt.Sprintf("%s: %v: %s of %d bytes at offset %d", e.Path, ErrNonTornDamage, where, e.Region.Length, e.Region.Offset)
+}
+
+func (e *DamageError) Is(target error) bool { return target == ErrNonTornDamage }
+
+// NonTornDamage checks the damage the most recent full walk skipped (see
+// RecoveryStats): it returns a *DamageError for the first damaged middle
+// region or tail that is no torn write (IsTornWrite), nil when every skipped
+// byte is a torn write or nothing was skipped, and a plain error when the
+// bytes cannot be read.
+func (fr *FileReader) NonTornDamage() error {
+	st := fr.recovery
+	if !st.Recovered() {
+		return nil
+	}
+	check := func(r DamagedRegion, tail bool) error {
+		if r.Length <= 0 {
+			return nil
+		}
+		data := make([]byte, r.Length)
+		if _, err := fr.file.ReadAt(data, r.Offset); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if !IsTornWrite(data) {
+			return &DamageError{Path: fr.filePath, Region: r, Tail: tail}
+		}
+		return nil
+	}
+	for _, r := range st.Regions {
+		if err := check(r, false); err != nil {
+			return err
+		}
+	}
+	if st.TailBytes > 0 {
+		info, err := fr.file.Stat()
+		if err != nil {
+			return err
+		}
+		return check(DamagedRegion{Offset: st.ValidEnd, Length: info.Size() - st.ValidEnd}, true)
+	}
+	return nil
 }
 
 func allZeroBytes(data []byte) bool {

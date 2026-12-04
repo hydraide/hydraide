@@ -9,7 +9,6 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -109,6 +108,13 @@ type chroniclerV2 struct {
 	// deletes the file, so whatever built a swamp on top of it anyway cannot
 	// damage or remove data it could not read. Protected by mu.
 	loadErr error
+
+	// damageFound is set when a compaction refused to rewrite the file
+	// because it holds a damaged stored block (v2.ErrNonTornDamage). Inline
+	// compaction then stops for this chronicler: every retry would read the
+	// whole file and fail the same way. Writes go on, the file is kept as it
+	// is, and the next Load refuses the swamp. Protected by mu.
+	damageFound bool
 }
 
 // NewV2 creates a new V2 chronicler that uses append-only storage.
@@ -373,6 +379,7 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) error {
 		totalFromHeader = int64(header.EntryCount)
 	}
 	recovery := reader.RecoveryStats()
+	damageErr := reader.NonTornDamage()
 	reader.Close()
 
 	// The reader skipped damage. Dropping it is right only when every damaged
@@ -383,15 +390,12 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) error {
 	// old values or deleted keys, so the load fails whether or not live
 	// entries remain. SalvageFile recovers such a file on an operator's
 	// explicit decision.
-	if recovery.Recovered() {
-		torn, detail, terr := c.damageIsTornWriteLocked(recovery)
-		if terr != nil {
-			return c.failLoadLocked("read damaged bytes", terr)
+	if damageErr != nil {
+		if !errors.Is(damageErr, v2.ErrNonTornDamage) {
+			return c.failLoadLocked("read damaged bytes", damageErr)
 		}
-		if !torn {
-			return c.failLoadLocked("read blocks", fmt.Errorf("%s is no torn block write (%d live entries readable, %d damaged regions, %d tail bytes)",
-				detail, len(index), recovery.SkippedRegions, recovery.TailBytes))
-		}
+		return c.failLoadLocked("read blocks", fmt.Errorf("%w (%d live entries readable, %d damaged regions, %d tail bytes)",
+			damageErr, len(index), recovery.SkippedRegions, recovery.TailBytes))
 	}
 
 	// Decode every entry before anything rewrites the file: an entry that
@@ -488,54 +492,6 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) error {
 func (c *chroniclerV2) failLoadLocked(step string, err error) error {
 	c.loadErr = fmt.Errorf("%w: %s: %s: %v", ErrSwampLoadFailed, c.hydFilePath, step, err)
 	return c.loadErr
-}
-
-// damageIsTornWriteLocked reports whether every damaged region the block
-// walk skipped and the tail after the last valid block are torn block writes
-// (v2.IsTornWrite). When not, detail names the first damage that is not.
-// Must be called with c.mu held.
-func (c *chroniclerV2) damageIsTornWriteLocked(recovery v2.RecoveryStats) (bool, string, error) {
-	f, err := os.Open(c.hydFilePath)
-	if err != nil {
-		return false, "", err
-	}
-	defer f.Close()
-	for _, r := range recovery.Regions {
-		data := make([]byte, r.Length)
-		if _, err := f.ReadAt(data, r.Offset); err != nil && !errors.Is(err, io.EOF) {
-			return false, "", err
-		}
-		if !v2.IsTornWrite(data) {
-			return false, fmt.Sprintf("damaged region of %d bytes at offset %d", r.Length, r.Offset), nil
-		}
-	}
-	torn, err := c.tornTailLocked(f, recovery.ValidEnd)
-	if err != nil {
-		return false, "", err
-	}
-	if !torn {
-		return false, fmt.Sprintf("damaged tail at offset %d", recovery.ValidEnd), nil
-	}
-	return true, "", nil
-}
-
-// tornTailLocked reports whether the bytes from validEnd (the end of the last
-// valid block, or the data start when there is none) to EOF are a torn block
-// write (v2.IsTornWrite), so no stored data is lost with them. Must be called
-// with c.mu held.
-func (c *chroniclerV2) tornTailLocked(f *os.File, validEnd int64) (bool, error) {
-	info, err := f.Stat()
-	if err != nil {
-		return false, err
-	}
-	if info.Size() <= validEnd {
-		return true, nil
-	}
-	data := make([]byte, info.Size()-validEnd)
-	if _, err := f.ReadAt(data, validEnd); err != nil && !errors.Is(err, io.EOF) {
-		return false, err
-	}
-	return v2.IsTornWrite(data), nil
 }
 
 // repairDamagedFileLocked rewrites a .hyd file whose block walk had to skip
@@ -847,11 +803,17 @@ func (c *chroniclerV2) maybeCompactInline() {
 		return
 	}
 
+	if c.damageFound {
+		return
+	}
 	if err := c.runCompactionLocked(); err != nil {
 		slog.Error("inline compaction failed",
 			"path", c.hydFilePath,
 			"error", err)
-		// Counters left as-is — next trigger will retry.
+		// Counters left as-is — next trigger will retry, unless the file
+		// holds a damaged stored block (see damageFound). The file is never
+		// changed by a failed compaction, so a Close still finishes with
+		// every write on disk.
 	}
 }
 
@@ -884,6 +846,11 @@ func (c *chroniclerV2) runCompactionLocked() error {
 	compactor := v2.NewCompactor(c.hydFilePath, c.maxBlockSize, 0)
 	result, err := compactor.Compact()
 	if err != nil {
+		// A damaged stored block aborts the rewrite before anything is
+		// written (Compact logs the region); the file stays as it is.
+		if errors.Is(err, v2.ErrNonTornDamage) {
+			c.damageFound = true
+		}
 		return err
 	}
 	if result == nil || !result.Compacted {
