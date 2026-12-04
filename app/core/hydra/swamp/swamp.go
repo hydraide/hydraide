@@ -2398,15 +2398,7 @@ func (s *swamp) SaveFunction(t treasure.Treasure, guardID guard.ID) treasure.Tre
 				s.addTreasureToBeacons(t)
 			}
 		} else if t.IsExpirationTimeChanged() {
-			// ExpirationTime moved (e.g. via PatchTreasures meta). Refresh
-			// only the expiration-time beacon: drop the stale entry and
-			// re-add it under the new sort key — unless the new value is 0
-			// ("never expires"), in which case leave it removed.
-			s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconASC, t.GetKey())
-			s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconDESC, t.GetKey())
-			if t.GetExpirationTime() != 0 {
-				s.addToExpirationTimeBeacon(t)
-			}
+			s.refileExpirationTime(t)
 		}
 		if !t.IsContentTypeChanged() {
 			// the content-type branch above already re-filed it everywhere
@@ -3540,6 +3532,12 @@ func (s *swamp) addTreasureToBeacons(d treasure.Treasure) {
 
 // deleteTreasureFromBeacons - delete the treasure from all beacons if the treasure is exists in the beacon
 func (s *swamp) deleteTreasureFromBeacons(key string) {
+	// Same lock as addTreasureToBeacons (see there): a delete that ran between
+	// the ASC and DESC halves of a build skipped the not yet built DESC half,
+	// whose build then filed the key from its earlier snapshot, so the deleted
+	// treasure stayed in that index.
+	s.beaconBuildMu.Lock()
+	defer s.beaconBuildMu.Unlock()
 	// delete the key from the beacon only if the beacon is initialized
 	s.deleteTreasureIfBeaconInitialized(s.keyBeaconASC, key)
 	s.deleteTreasureIfBeaconInitialized(s.keyBeaconDESC, key)
@@ -3814,7 +3812,13 @@ func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, b
 		}
 	}
 
+	// A beacon left unpublished by an earlier failed sort still holds the rows
+	// that build pushed; PushManyFromMap appends, so without the Reset every
+	// retried build would add all treasures again. (The value sorts no longer
+	// fail on a treasure of another type, but a retry must never grow the
+	// beacon.)
 	if !beaconASC.IsInitialized() {
+		beaconASC.Reset()
 		beaconASC.PushManyFromMap(s.treasuresForBeacon(bc))
 		if err := sortBeaconBy(beaconASC, bc, IndexOrderAsc); err != nil {
 			// Leave it unpublished (initialized stays false) so a later build
@@ -3826,6 +3830,7 @@ func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, b
 	}
 
 	if !beaconDESC.IsInitialized() {
+		beaconDESC.Reset()
 		beaconDESC.PushManyFromMap(s.treasuresForBeacon(bc))
 		if err := sortBeaconBy(beaconDESC, bc, IndexOrderDesc); err != nil {
 			// Leave it unpublished (initialized stays false) so a later build
@@ -3836,6 +3841,24 @@ func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, b
 		}
 	}
 
+}
+
+// refileExpirationTime re-files a treasure whose ExpirationTime moved (e.g.
+// via PatchTreasures meta) in the expiration-time beacon: drop the stale entry
+// and re-add it under the new sort key, unless the new value is 0 ("never
+// expires"), in which case it stays removed. Same lock as addTreasureToBeacons
+// (see there): without it the re-file could land between the ASC and DESC
+// halves of a build, and its Add into the not yet built DESC half marked that
+// half initialized with one row, so the build skipped it and every
+// descending read returned one treasure.
+func (s *swamp) refileExpirationTime(t treasure.Treasure) {
+	s.beaconBuildMu.Lock()
+	defer s.beaconBuildMu.Unlock()
+	s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconASC, t.GetKey())
+	s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconDESC, t.GetKey())
+	if t.GetExpirationTime() != 0 {
+		s.addToExpirationTimeBeacon(t)
+	}
 }
 
 // refileChangedSortKeys re-files an existing treasure in the beacons whose

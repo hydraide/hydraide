@@ -4,8 +4,8 @@
 package beacon
 
 import (
+	"cmp"
 	"errors"
-	"fmt"
 	"maps"
 	"sort"
 	"sync"
@@ -1756,458 +1756,129 @@ func (b *beacon) SortByUpdateTimeDesc() error {
 	return nil
 }
 
-func (b *beacon) SortByValueFloat32ASC() error {
+// sortByValue sorts the ordered slice by the content value get returns, the
+// one comparator behind every SortByValue* method.
+//
+// A treasure whose content is not of the sorted type (void, e.g. a zero that a
+// record written by an older server lost, or a value of another type) counts
+// as smaller than every value of the type: it comes first in ascending order
+// and last in descending order, so the descending index is the ascending one
+// reversed. A lost zero of an unsigned or string value therefore sits where
+// its zero would sit, and the read never fails. Earlier the int64 sort refused
+// the whole index for such a treasure (the build never finished and every read
+// pushed all treasures again), and the other comparators returned false both
+// ways, which is not a strict weak ordering and could scramble the whole
+// order.
+//
+// Values are read once per sort (one treasure lock each, not one per
+// comparison); cmp.Compare orders a float NaN before every other value, so the
+// float order is a strict weak ordering too. The sort is stable, so equal
+// values keep their positions across the incremental re-sorts.
+func sortByValue[T cmp.Ordered](b *beacon, get func(treasure.Treasure) (T, error), desc bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.isOrdered {
 		return errors.New("the beacon is not ordered")
 	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentFloat32()
-		if err != nil {
+
+	type item struct {
+		value   T
+		isValue bool
+		t       treasure.Treasure
+	}
+	items := make([]item, len(b.treasuresByOrder))
+	for i, t := range b.treasuresByOrder {
+		v, err := get(t)
+		items[i] = item{value: v, isValue: err == nil, t: t}
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		a, c := items[i], items[j]
+		if a.isValue != c.isValue {
+			// a non-matching treasure is the smallest value
+			if desc {
+				return a.isValue
+			}
+			return c.isValue
+		}
+		if !a.isValue {
 			return false
 		}
-		lVal, err := b.treasuresByOrder[l].GetContentFloat32()
-		if err != nil {
-			return false
+		if desc {
+			return cmp.Less(c.value, a.value)
 		}
-		return kVal < lVal
+		return cmp.Less(a.value, c.value)
 	})
+
+	for i, it := range items {
+		b.treasuresByOrder[i] = it.t
+	}
 	return nil
+}
+
+func (b *beacon) SortByValueFloat32ASC() error {
+	return sortByValue(b, treasure.Treasure.GetContentFloat32, false)
 }
 func (b *beacon) SortByValueFloat32DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentFloat32()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentFloat32()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentFloat32, true)
 }
 func (b *beacon) SortByValueFloat64ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentFloat64()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentFloat64()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentFloat64, false)
 }
 func (b *beacon) SortByValueFloat64DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentFloat64()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentFloat64()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentFloat64, true)
 }
-
 func (b *beacon) SortByValueUint8ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint8()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint8()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint8, false)
 }
 func (b *beacon) SortByValueUint8DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint8()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint8()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint8, true)
 }
-
 func (b *beacon) SortByValueUint16ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint16()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint16()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint16, false)
 }
 func (b *beacon) SortByValueUint16DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint16()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint16()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint16, true)
 }
-
 func (b *beacon) SortByValueUint32ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint32()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint32()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint32, false)
 }
 func (b *beacon) SortByValueUint32DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint32()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint32()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint32, true)
 }
-
 func (b *beacon) SortByValueUint64ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint64()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint64()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint64, false)
 }
 func (b *beacon) SortByValueUint64DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentUint64()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentUint64()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentUint64, true)
 }
-
 func (b *beacon) SortByValueInt8ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentInt8()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentInt8()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt8, false)
 }
 func (b *beacon) SortByValueInt8DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentInt8()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentInt8()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt8, true)
 }
 func (b *beacon) SortByValueInt16ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentInt16()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentInt16()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt16, false)
 }
 func (b *beacon) SortByValueInt16DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentInt16()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentInt16()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt16, true)
 }
 func (b *beacon) SortByValueInt32ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentInt32()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentInt32()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt32, false)
 }
 func (b *beacon) SortByValueInt32DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentInt32()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentInt32()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt32, true)
 }
-
 func (b *beacon) SortByValueInt64ASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-
-	// Extract values in advance, and throw an error if any of them are invalid.
-	type item struct {
-		value int64
-		t     treasure.Treasure
-	}
-
-	items := make([]item, 0, len(b.treasuresByOrder))
-	for i, t := range b.treasuresByOrder {
-		v, err := t.GetContentInt64()
-		if err != nil {
-			return fmt.Errorf("cannot sort ascending: index %d, key %q is not an int64: %w", i, t.GetKey(), err)
-		}
-		items = append(items, item{value: v, t: t})
-	}
-
-	// ordering the items by value
-	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].value < items[j].value
-	})
-
-	// load back all ordered items
-	for i, it := range items {
-		b.treasuresByOrder[i] = it.t
-	}
-
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt64, false)
 }
-
 func (b *beacon) SortByValueInt64DESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-
-	type item struct {
-		value int64
-		t     treasure.Treasure
-	}
-
-	items := make([]item, 0, len(b.treasuresByOrder))
-	for i, t := range b.treasuresByOrder {
-		v, err := t.GetContentInt64()
-		if err != nil {
-			return fmt.Errorf("cannot sort descending: index %d, key %q is not an int64: %w", i, t.GetKey(), err)
-		}
-		items = append(items, item{value: v, t: t})
-	}
-
-	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].value > items[j].value
-	})
-
-	for i, it := range items {
-		b.treasuresByOrder[i] = it.t
-	}
-
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentInt64, true)
 }
-
 func (b *beacon) SortByValueStringASC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentString()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentString()
-		if err != nil {
-			return false
-		}
-		return kVal < lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentString, false)
 }
 func (b *beacon) SortByValueStringDESC() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		kVal, err := b.treasuresByOrder[k].GetContentString()
-		if err != nil {
-			return false
-		}
-		lVal, err := b.treasuresByOrder[l].GetContentString()
-		if err != nil {
-			return false
-		}
-		return kVal > lVal
-	})
-	return nil
+	return sortByValue(b, treasure.Treasure.GetContentString, true)
 }
