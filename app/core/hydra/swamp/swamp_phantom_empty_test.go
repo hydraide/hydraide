@@ -161,6 +161,9 @@ func TestPhantomEmptyBeaconRace(t *testing.T) {
 		wg.Wait()
 
 		sw.CeaseVigil()
+		// Close it, or its write ticker keeps flushing after the test and
+		// (the writer recreates a missing folder) races the TempDir cleanup.
+		sw.Close()
 	}
 
 	if len(shortReads) > 0 {

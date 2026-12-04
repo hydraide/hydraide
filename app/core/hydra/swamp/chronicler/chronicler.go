@@ -8,7 +8,6 @@ package chronicler
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"math"
 	"os"
@@ -209,8 +208,9 @@ func (c *chronicler) IsFilesystemInitiated() bool {
 
 // Load the whole swamp from the filesystem with all contents and return with it.
 //
-// A missing swamp folder is an empty swamp. Any other read error, and a
-// treasure that cannot be decoded, fails the load: a partly loaded swamp would
+// A missing swamp folder is an empty swamp. Any other read error (including a
+// chunk file that cannot be opened because it vanished or is a dangling
+// link), and a treasure that cannot be decoded, fails the load: a partly loaded swamp would
 // look empty or incomplete, and a later delete could remove the files.
 // GetAllFileContents still skips a chunk file that does not decompress or
 // parse (a torn write of the non-atomic V1 SaveFile, whose content is lost
@@ -222,7 +222,12 @@ func (c *chronicler) Load(indexObj beacon.Beacon) error {
 
 	contents, err := c.filesystemInterface.GetAllFileContents(c.swampDataFolderPath, metadata.MetaFile)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		// Only the swamp folder itself missing is an empty swamp. A chunk file
+		// that cannot be opened also wraps fs.ErrNotExist (a dangling symlink,
+		// a file removed between the listing and the open), but the folder may
+		// hold data: treating that as empty would let a later destroy delete
+		// every chunk.
+		if errors.Is(err, filesystem.ErrFolderNotExist) {
 			return nil
 		}
 		c.loadErr = fmt.Errorf("%w: %s: %v", ErrSwampLoadFailed, c.swampDataFolderPath, err)

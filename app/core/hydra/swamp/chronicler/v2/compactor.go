@@ -1,7 +1,9 @@
 package v2
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -60,6 +62,11 @@ func (c *Compactor) ShouldCompact() (bool, float64, error) {
 	if err != nil {
 		return false, 0, err
 	}
+	// Report a damaged stored block instead of a fragmentation computed
+	// without it, so a compaction run lists the file as failed.
+	if err := RefuseRewriteOnDamage("compaction check", reader, reader.GetSwampName()); err != nil {
+		return false, 0, err
+	}
 
 	return fragmentation >= c.threshold, fragmentation, nil
 }
@@ -109,6 +116,14 @@ func (c *Compactor) Compact() (*CompactionResult, error) {
 		return result, err
 	}
 
+	// A damaged stored block fails the compaction whatever the fragmentation
+	// is: the fragmentation above was computed without that block.
+	if err := RefuseRewriteOnDamage("compaction", reader, reader.GetSwampName()); err != nil {
+		reader.Close()
+		result.Error = err
+		return result, err
+	}
+
 	result.Fragmentation = fragmentation
 	result.TotalEntries = totalCount
 	result.LiveEntries = liveCount
@@ -124,6 +139,16 @@ func (c *Compactor) Compact() (*CompactionResult, error) {
 	// Load live entries index and swamp name
 	index, swampName, err := reader.LoadIndex()
 	if err != nil {
+		reader.Close()
+		result.Error = err
+		return result, err
+	}
+
+	// The walk skips damaged blocks. A torn write may be dropped, damage of
+	// stored data must not: rewriting from the index would drop that block
+	// silently (old values or deleted keys could come back). Abort before
+	// anything is written, the file stays as it is.
+	if err := RefuseRewriteOnDamage("compaction", reader, swampName); err != nil {
 		reader.Close()
 		result.Error = err
 		return result, err
@@ -177,6 +202,38 @@ func (c *Compactor) Compact() (*CompactionResult, error) {
 	result.Compacted = true
 
 	return result, nil
+}
+
+// logRewriteRefused logs a rewrite that was aborted because the file holds
+// damage of stored data (ErrNonTornDamage), with the damaged region.
+func logRewriteRefused(op, filePath, swampName string, err error) {
+	var de *DamageError
+	if errors.As(err, &de) {
+		slog.Error("refusing to rewrite swamp file with a damaged stored block",
+			"operation", op,
+			"path", filePath,
+			"swamp_name", swampName,
+			"region_offset", de.Region.Offset,
+			"region_length", de.Region.Length,
+			"tail", de.Tail)
+		return
+	}
+	slog.Error("refusing to rewrite swamp file, cannot check its damaged bytes",
+		"operation", op,
+		"path", filePath,
+		"swamp_name", swampName,
+		"error", err)
+}
+
+// RefuseRewriteOnDamage returns nil when the most recent full walk of reader
+// skipped no damage of stored data. Otherwise it logs the refused rewrite
+// (op names it) and returns the error; the caller must not rewrite the file.
+func RefuseRewriteOnDamage(op string, reader *FileReader, swampName string) error {
+	if err := reader.NonTornDamage(); err != nil {
+		logRewriteRefused(op, reader.filePath, swampName, err)
+		return err
+	}
+	return nil
 }
 
 // CompactIfNeeded checks fragmentation and compacts only if threshold is exceeded

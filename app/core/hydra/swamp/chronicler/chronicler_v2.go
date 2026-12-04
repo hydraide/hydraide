@@ -9,7 +9,6 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -109,6 +108,13 @@ type chroniclerV2 struct {
 	// deletes the file, so whatever built a swamp on top of it anyway cannot
 	// damage or remove data it could not read. Protected by mu.
 	loadErr error
+
+	// damageFound is set when a compaction refused to rewrite the file
+	// because it holds a damaged stored block (v2.ErrNonTornDamage). Inline
+	// compaction then stops for this chronicler: every retry would read the
+	// whole file and fail the same way. Writes go on, the file is kept as it
+	// is, and the next Load refuses the swamp. Protected by mu.
+	damageFound bool
 }
 
 // NewV2 creates a new V2 chronicler that uses append-only storage.
@@ -276,22 +282,28 @@ func (c *chroniclerV2) Destroy() {
 // reads with "no data", and a write plus a delete would empty it and delete
 // the file with all its data. Fatal:
 //   - the file cannot be stat-ed, opened or read (permission, I/O error);
-//   - the file header or the V3 swamp name is invalid or cut short;
+//   - the file header is invalid, or the V3 swamp name is cut short in a file
+//     that is not the crash leftover below;
 //   - the block walk hits an I/O error;
-//   - the reader had to skip damaged bytes and no live entry is left, unless
-//     the damage is only a torn last block write (see tornTailLocked);
+//   - the reader had to skip damaged bytes that are no torn block write
+//     (v2.IsTornWrite), typically a complete block that fails its checksum
+//     (bit rot), whether or not live entries remain: dropping a stored block
+//     could bring back old values or deleted keys. SalvageFile recovers such
+//     a file on an operator's explicit decision;
 //   - an entry of a valid block does not decode into a treasure.
 //
-// Recoverable, as before (intentional crash recovery):
+// Recoverable (intentional crash recovery):
 //   - no file, or a file shorter than its header (created right before a
 //     crash; holds no data, the writer recreates it): empty swamp;
-//   - invalid bytes between or after valid blocks (torn block writes) while
-//     live entries remain: the reader skips them and the file is rewritten
-//     from the valid blocks (repairDamagedFileLocked);
-//   - the same with no live entry left, when the only damage is a torn
-//     last block write (all zero bytes, or one block cut short at EOF):
-//     empty swamp, the file is rewritten. A crash during the first write of
-//     a new swamp leaves this.
+//   - a fresh V3 header (no block, no entry recorded) and a file that ends
+//     inside the swamp name (the process died between the header and the
+//     name write): empty swamp, the writer recreates the file;
+//   - invalid bytes between or after valid blocks when every damaged region
+//     and the tail are torn block writes (all zero bytes, a cut block
+//     header, a block cut short, or a block header whose body is all zero):
+//     the reader skips them and the file is rewritten from the valid blocks
+//     (repairDamagedFileLocked), an empty swamp when no live entry is left.
+//     A crash during a block append leaves this.
 //
 // After a failed Load the chronicler refuses Write, ForceCompaction, the
 // Close compaction and Destroy, so nothing can change or delete the file.
@@ -329,6 +341,21 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) error {
 		return nil
 	}
 
+	// A crash between the header write and the swamp name write of a new
+	// file leaves a header and part of the name, nothing after it. It holds
+	// no data; ensureWriter recreates the file on the first Write.
+	cutName, err := v2.IsCutSwampNameLeftover(c.hydFilePath, c.swampName)
+	if err != nil {
+		return c.failLoadLocked("open", err)
+	}
+	if cutName {
+		slog.Warn("swamp file ends inside its swamp name, treating it as empty",
+			"path", c.hydFilePath,
+			"swamp_name", c.swampName,
+			"file_size", fileInfo.Size())
+		return nil
+	}
+
 	// Open the reader
 	reader, err := v2.NewFileReader(c.hydFilePath)
 	if err != nil {
@@ -352,25 +379,23 @@ func (c *chroniclerV2) Load(indexObj beacon.Beacon) error {
 		totalFromHeader = int64(header.EntryCount)
 	}
 	recovery := reader.RecoveryStats()
+	damageErr := reader.NonTornDamage()
 	reader.Close()
 
-	// The reader skipped damage and nothing live is left: the swamp would
-	// come up empty. That is right only when the damage is what a crash
-	// during the last block write leaves behind (nothing else was lost);
-	// otherwise the file is corrupt and its data unreadable.
-	if recovery.Recovered() && len(index) == 0 {
-		if recovery.SkippedRegions > 0 {
-			return c.failLoadLocked("read blocks", fmt.Errorf("no live entry left after skipping %d damaged regions (%d bytes) and %d tail bytes",
-				recovery.SkippedRegions, recovery.SkippedBytes, recovery.TailBytes))
+	// The reader skipped damage. Dropping it is right only when every damaged
+	// region and the tail are what a crash during a block append leaves
+	// behind (v2.IsTornWrite): those bytes never held stored data. A complete
+	// block that fails its checksum (bit rot) or bytes that are no block at
+	// all are damage of stored data: dropping that block could bring back
+	// old values or deleted keys, so the load fails whether or not live
+	// entries remain. SalvageFile recovers such a file on an operator's
+	// explicit decision.
+	if damageErr != nil {
+		if !errors.Is(damageErr, v2.ErrNonTornDamage) {
+			return c.failLoadLocked("read damaged bytes", damageErr)
 		}
-		torn, terr := c.tornTailLocked(recovery.ValidEnd)
-		if terr != nil {
-			return c.failLoadLocked("read damaged tail", terr)
-		}
-		if !torn {
-			return c.failLoadLocked("read blocks", fmt.Errorf("no live entry left, %d damaged bytes at offset %d are no torn block write",
-				recovery.TailBytes, recovery.ValidEnd))
-		}
+		return c.failLoadLocked("read blocks", fmt.Errorf("%w (%d live entries readable, %d damaged regions, %d tail bytes)",
+			damageErr, len(index), recovery.SkippedRegions, recovery.TailBytes))
 	}
 
 	// Decode every entry before anything rewrites the file: an entry that
@@ -469,59 +494,17 @@ func (c *chroniclerV2) failLoadLocked(step string, err error) error {
 	return c.loadErr
 }
 
-// tornTailLocked reports whether the bytes from validEnd (the end of the last
-// valid block, or the data start when there is none) to EOF are what a crash
-// during a block write leaves behind, so no stored data is lost with them:
-//   - every byte is zero (the file size grew but the data never reached the
-//     disk), or
-//   - they are shorter than a block header, or
-//   - they start with a plausible block header whose block would end past
-//     EOF (the block write was cut short).
-//
-// Anything else, typically a complete block that fails its checksum or bytes
-// that are no block header at all, is corruption of data that was stored.
-// Must be called with c.mu held.
-func (c *chroniclerV2) tornTailLocked(validEnd int64) (bool, error) {
-	f, err := os.Open(c.hydFilePath)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return false, err
-	}
-	if info.Size() <= validEnd {
-		return true, nil
-	}
-	data := make([]byte, info.Size()-validEnd)
-	if _, err := f.ReadAt(data, validEnd); err != nil && !errors.Is(err, io.EOF) {
-		return false, err
-	}
-	if allZero(data) {
-		return true, nil
-	}
-	if len(data) < v2.BlockHeaderSize {
-		return true, nil
-	}
-	bh := &v2.BlockHeader{}
-	if err := bh.Deserialize(data[:v2.BlockHeaderSize]); err != nil {
-		return false, nil
-	}
-	plausible := bh.CompressedSize > 0 && bh.UncompressedSize > 0 && bh.EntryCount > 0 && bh.Flags == 0
-	end := int64(v2.BlockHeaderSize) + int64(bh.CompressedSize)
-	return plausible && end > int64(len(data)), nil
-}
-
 // repairDamagedFileLocked rewrites a .hyd file whose block walk had to skip
 // invalid bytes, using the index recovered from the valid blocks. It runs
 // regardless of the compaction settings and the Load size cap, because a
 // damaged file must never keep growing. Returns true when the file was
 // rewritten. Must be called with c.mu held and no writer open.
 //
-// If the rewrite fails, a torn tail is truncated to the end of the last valid
-// block so the next writer does not append after it. Damage in the middle of
-// the file stays; the reader keeps skipping it on every load.
+// Load calls it only when every skipped region is a torn block write, so the
+// rewrite drops no stored data. If the rewrite fails, a torn tail is
+// truncated to the end of the last valid block so the next writer does not
+// append after it. A torn region in the middle of the file stays; the reader
+// keeps skipping it on every load.
 func (c *chroniclerV2) repairDamagedFileLocked(index map[string][]byte, recovery v2.RecoveryStats) bool {
 	slog.Warn("swamp file damaged, recovered past invalid blocks",
 		"path", c.hydFilePath,
@@ -594,8 +577,10 @@ func (c *chroniclerV2) Write(treasures []treasure.Treasure) {
 
 	// Ensure we have a writer (lazy initialization)
 	if err := c.ensureWriter(); err != nil {
-		slog.Error("cannot initialize swamp file writer",
+		slog.Error("cannot initialize swamp file writer, the treasures of this flush are not on disk",
 			"path", c.hydFilePath,
+			"swamp_name", c.swampName,
+			"treasures", len(treasures),
 			"error", err)
 		return
 	}
@@ -725,6 +710,35 @@ func (c *chroniclerV2) ensureWriter() error {
 			return rerr
 		}
 		isNewFile = true
+	} else if err == nil {
+		// Header written, swamp name cut short by a crash (see Load):
+		// appending after it would put blocks at the wrong offset. It holds
+		// no data, so replace it with a fresh file.
+		cutName, cerr := v2.IsCutSwampNameLeftover(c.hydFilePath, c.swampName)
+		if cerr != nil {
+			return cerr
+		}
+		if cutName {
+			slog.Warn("recreating swamp file whose swamp name was cut short",
+				"path", c.hydFilePath,
+				"swamp_name", c.swampName,
+				"file_size", fi.Size())
+			if rerr := os.Remove(c.hydFilePath); rerr != nil && !os.IsNotExist(rerr) {
+				return rerr
+			}
+			isNewFile = true
+		}
+	}
+
+	if isNewFile {
+		// The folder is created when the swamp is summoned, but a writer
+		// opens lazily, up to a write interval later. Creating the file in a
+		// folder that is gone by then failed with "no such file or
+		// directory" and dropped the whole flush (PLAN 6.18), so make sure
+		// the folder exists right before the file is created.
+		if err := os.MkdirAll(filepath.Dir(c.hydFilePath), os.ModePerm); err != nil {
+			return err
+		}
 	}
 
 	var writer *v2.FileWriter
@@ -802,11 +816,17 @@ func (c *chroniclerV2) maybeCompactInline() {
 		return
 	}
 
+	if c.damageFound {
+		return
+	}
 	if err := c.runCompactionLocked(); err != nil {
 		slog.Error("inline compaction failed",
 			"path", c.hydFilePath,
 			"error", err)
-		// Counters left as-is — next trigger will retry.
+		// Counters left as-is — next trigger will retry, unless the file
+		// holds a damaged stored block (see damageFound). The file is never
+		// changed by a failed compaction, so a Close still finishes with
+		// every write on disk.
 	}
 }
 
@@ -839,6 +859,11 @@ func (c *chroniclerV2) runCompactionLocked() error {
 	compactor := v2.NewCompactor(c.hydFilePath, c.maxBlockSize, 0)
 	result, err := compactor.Compact()
 	if err != nil {
+		// A damaged stored block aborts the rewrite before anything is
+		// written (Compact logs the region); the file stays as it is.
+		if errors.Is(err, v2.ErrNonTornDamage) {
+			c.damageFound = true
+		}
 		return err
 	}
 	if result == nil || !result.Compacted {
@@ -885,15 +910,6 @@ func (c *chroniclerV2) decodeTreasure(data []byte) (treasure.Treasure, error) {
 	}
 
 	return t, nil
-}
-
-func allZero(data []byte) bool {
-	for _, b := range data {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // cleanupEmptyFolders removes empty parent folders up to maxDepth levels.

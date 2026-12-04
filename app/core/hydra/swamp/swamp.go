@@ -1049,7 +1049,7 @@ type Info struct {
 
 type swamp struct {
 	mu              sync.RWMutex
-	writerLock      sync.Mutex // mutex for the writer
+	flushMu         sync.Mutex // serialises the flushes of the write buffer (fileWriterHandler)
 	closeWriteMutex sync.Mutex // mutex for the closeWrite function
 	closeMutex      sync.Mutex // mutex for the close function
 	beaconBuildMu   sync.Mutex // serializes lazy read-beacon builds (buildBeacon)
@@ -2605,27 +2605,36 @@ func (s *swamp) finishClose() {
 	// we are closing the swamp and we don't need to write the file pointers to the treasures
 	if atomic.LoadInt32(&s.inMemorySwamp) == 0 {
 		s.chroniclerInterface.DontSendFilePointer()
-		// write files to the filesystem that are waiting for the writer
-		// (takes and returns its own flush slot)
-		s.fileWriterHandler(true)
+		// The last flush and the chronicler close run under flushMu, so a
+		// flush that started before the closing flip (the write ticker, a
+		// zero write interval Save) finishes first, and none can write
+		// between this flush and the chronicler close (it would reopen the
+		// writer of a closed instance).
+		func() {
+			s.flushMu.Lock()
+			defer s.flushMu.Unlock()
+			// write files to the filesystem that are waiting for the writer
+			// (takes and returns its own flush slot)
+			s.flushLocked(true)
 
-		// The metadata save and the chronicler close (final block flush,
-		// header rewrite, fsync, optional compaction) are disk writes too, so
-		// they run under a flush slot. The slot is taken only after
-		// fileWriterHandler returned its own: slots are never nested.
-		flushlimit.Do(func() {
-			// save metadata to the filesystem if there is any changes
-			s.metadataInterface.SaveToFile()
+			// The metadata save and the chronicler close (final block flush,
+			// header rewrite, fsync, optional compaction) are disk writes too, so
+			// they run under a flush slot. The slot is taken only after
+			// flushLocked returned its own: slots are never nested.
+			flushlimit.Do(func() {
+				// save metadata to the filesystem if there is any changes
+				s.metadataInterface.SaveToFile()
 
-			// Close the chronicler to flush any remaining buffered data and close file handles.
-			// This is CRITICAL for V2 engine which uses a persistent writer.
-			// For V1 engine, this is a no-op.
-			if err := s.chroniclerInterface.Close(); err != nil {
-				slog.Error("failed to close chronicler",
-					"swamp", s.name.Get(),
-					"error", err)
-			}
-		})
+				// Close the chronicler to flush any remaining buffered data and close file handles.
+				// This is CRITICAL for V2 engine which uses a persistent writer.
+				// For V1 engine, this is a no-op.
+				if err := s.chroniclerInterface.Close(); err != nil {
+					slog.Error("failed to close chronicler",
+						"swamp", s.name.Get(),
+						"error", err)
+				}
+			})
+		}()
 	}
 
 	// megvárjuk a bezárás előtt, hogy a chronicler minden adatot kiírjon a filerendszerbe, különben lehet olyan, hogy
@@ -3279,32 +3288,43 @@ func (s *swamp) WriteTreasuresToFilesystem() {
 }
 
 // fileWriterHandler writes all new, modified or deleted treasures to the chroniclerInterface
-// and sets the writeActive to 0 when it is finished and empty the treasuresWaitingForWriter slice
-// ONLY ONE fileWriterHandler can be active at the same time to prevent the concurrent loader writes to the chroniclerInterface
+// and empties the treasuresWaitingForWriter buffer.
+//
+// Flushes of one swamp are serialised by flushMu, from taking the write
+// buffer through the chronicler Write and Sync. Two flushes that ran side by
+// side could reach the chronicler in the other order than they took their
+// batches: a flush that took a delete marker and then waited (for the flush
+// slot or the chronicler lock) wrote it AFTER a later flush wrote the key's
+// re-created value, so the file replayed "insert, delete" and the
+// acknowledged value was gone after the next load (zero write interval, where
+// every Save flushes from its own goroutine). The old check of
+// isFilesystemWritingActive returned only from its inner closure and never
+// kept a second flush out. Waiting for the running flush instead of skipping
+// keeps the zero write interval contract: Save returns after its value is on
+// disk.
+//
+// Lock order: flushMu, then a flush slot, then the chronicler lock and the
+// treasure guards inside Write. A caller must not hold a treasure guard or
+// s.mu while it calls this; SaveFunction releases the caller's guard first.
 func (s *swamp) fileWriterHandler(isCloseWrite bool) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	s.flushLocked(isCloseWrite)
+}
 
-	// ha nem zárási esemény miatt akarjuk a kiírást megvalósítani
+// fileWriterAfterTakeHook is a test-only injection point between taking the
+// write buffer and handing the batch to the chronicler. Production leaves it
+// unset.
+var fileWriterAfterTakeHook atomic.Pointer[func(batch []treasure.Treasure)]
+
+// flushLocked is fileWriterHandler for callers that hold flushMu.
+func (s *swamp) flushLocked(isCloseWrite bool) {
+
+	// isFilesystemWritingActive tells the idle evictor and the write ticker
+	// that a flush runs. A close write leaves it set: the swamp is closing.
+	atomic.StoreInt32(&s.isFilesystemWritingActive, 1)
 	if !isCloseWrite {
-
-		func() {
-			s.writerLock.Lock()
-			defer s.writerLock.Unlock()
-			if atomic.LoadInt32(&s.isFilesystemWritingActive) == 1 {
-				return
-			}
-			atomic.StoreInt32(&s.isFilesystemWritingActive, 1)
-		}()
-
-		// feloldjuk az írási lockot mert még nem kell zárjuk a swampot
 		defer atomic.StoreInt32(&s.isFilesystemWritingActive, 0)
-
-	} else {
-
-		// ha zárási esemény miatt akarjuk a kiírást megvalósítani
-		// akkor elég, ha csak beállítjuk az aktív írást, 1-re, mert később
-		// már nem lesz szükség rá.
-		atomic.StoreInt32(&s.isFilesystemWritingActive, 1)
-
 	}
 
 	// if there is no treasures waiting for write, then return
@@ -3331,8 +3351,13 @@ func (s *swamp) fileWriterHandler(isCloseWrite bool) {
 		return
 	}
 
-	// A Write funkció megvárja ameddig az előző write befejezi a munkáját, így nem kell
-	// külön szinkronizálni a két írási folyamatot
+	if hook := fileWriterAfterTakeHook.Load(); hook != nil {
+		(*hook)(treasuresToWrite)
+	}
+
+	// flushMu keeps every other flush of this swamp out until this batch is
+	// written and synced, so batches reach the file in the order they left
+	// the buffer.
 	s.chroniclerInterface.Write(treasuresToWrite)
 
 	// Durability barrier. Write() only moves entries into the V2 writer's

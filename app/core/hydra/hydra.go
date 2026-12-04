@@ -334,10 +334,12 @@ type hydra struct {
 	// infoSubscribers  map[string]map[uuid.UUID]chan *swamp.Info
 	infoSubscribers sync.Map
 
-	// summoningSwamps csak olyan swampokat tárol, amiket éppen summonolunk, hogy két rutin ne summonolhassa ugyanazt
-	// a swampot, különben képesek lennének egyszerre létrehozni, ugyanazt a swampot. Így ha az egyik summonolja a swampot,
-	// akkor meg kell várja a másik, hogy az első visszakapja azt.
-	summoningSwamps sync.Map
+	// summonGates serialises the summons of one swamp name, so two
+	// goroutines can never both find the swamp missing and each create (and
+	// hand out) their own instance. Guarded by summonGatesMu; see
+	// enterSummon.
+	summonGatesMu sync.Mutex
+	summonGates   map[string]*summonGate
 
 	// creationMu orders the shutdown check of a swamp creation against
 	// GracefulStop: a creation registers in creations only while holding it
@@ -395,18 +397,68 @@ func (h *hydra) GetLocker() lock.Lock {
 	return h.lockerInterface
 }
 
-// SwampWaiter struct-t használjuk a swampokra várakozásra
-type SwampWaiter struct {
-	cond  *sync.Cond
-	ready bool
-	count int32 // store the number of waiting goroutines
+// summonGate is the per-name mutual exclusion of SummonSwamp. sem holds one
+// token: the summoner that put it in owns the summon of that name. refs
+// counts the summoners that use the gate (inside or waiting) and is guarded
+// by hydra.summonGatesMu; the last one removes the gate from the map.
+//
+// The old gate (a sync.Cond with a waiter count) deleted itself from the map
+// whenever its count hit 0, but the count was raised only by summoners that
+// waited and lowered by every summoner. With one summoner inside and one
+// waiting, the first one's exit removed the gate while the second was taking
+// it; a third summoner then created a new gate and ran next to the second.
+// Both found no instance after a close, both created one, and both handed
+// theirs out: two live instances of one swamp. Writes into the replaced one
+// were acknowledged and never seen again, and its destroy deleted the file
+// and folders under the other one (PLAN 6.17, 6.18).
+type summonGate struct {
+	sem  chan struct{}
+	refs int
 }
 
-func newSwampWaiter() *SwampWaiter {
-	return &SwampWaiter{
-		cond:  sync.NewCond(&sync.Mutex{}),
-		ready: false,
+// summonGateTestHook is a test-only injection point: it runs right after a
+// summoner entered the gate of swampName. Production leaves it unset.
+var summonGateTestHook atomic.Pointer[func(swampName string)]
+
+// enterSummon waits until the caller owns the summon of swampName (or ctx is
+// done) and returns the release function.
+func (h *hydra) enterSummon(ctx context.Context, swampName string) (func(), error) {
+	h.summonGatesMu.Lock()
+	if h.summonGates == nil {
+		h.summonGates = make(map[string]*summonGate)
 	}
+	gate := h.summonGates[swampName]
+	if gate == nil {
+		gate = &summonGate{sem: make(chan struct{}, 1)}
+		h.summonGates[swampName] = gate
+	}
+	gate.refs++
+	h.summonGatesMu.Unlock()
+
+	leave := func() {
+		h.summonGatesMu.Lock()
+		gate.refs--
+		if gate.refs == 0 {
+			delete(h.summonGates, swampName)
+		}
+		h.summonGatesMu.Unlock()
+	}
+
+	select {
+	case gate.sem <- struct{}{}:
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+
+	if hook := summonGateTestHook.Load(); hook != nil {
+		(*hook)(swampName)
+	}
+
+	return func() {
+		<-gate.sem
+		leave()
+	}, nil
 }
 
 // SummonSwamp creates a new swamp or returns the existing one
@@ -420,44 +472,13 @@ func (h *hydra) SummonSwamp(ctx context.Context, islandID uint64, swampName name
 		h.afterShutdownCheck()
 	}
 
-	// the swamp is actually summoning, so we need to wait for the other process to finish the summoning process
-	// to prevent the same swamp to be summoned or created twice...
-	// if the ok is true then the swamp is already summoning, so we need to wait for the other process to finish the summoning process
-	// if the ok is false then the swamp is not summoning, so we can start the summoning process and store the swamp in the map
-	// immediately
-	result, _ := h.summoningSwamps.LoadOrStore(swampName.Get(), newSwampWaiter())
-	waiter, _ := result.(*SwampWaiter)
-
-	// lezárjuk a következő kódrészt, így csak egyetlen rutin futhatja egyszerre egy domain néven belül
-	waiter.cond.L.Lock()
-	for waiter.ready {
-		select {
-		case <-ctx.Done():
-			// Ha a kontextus megszakad, jelezzük a többi várakozó goroutinnak, hogy ne várjanak tovább
-			waiter.cond.Broadcast()
-			waiter.cond.L.Unlock()
-			return nil, ctx.Err() // Visszatérünk a kontextus hibaüzenetével
-		default:
-			atomic.AddInt32(&waiter.count, 1)
-			waiter.cond.Wait()
-		}
+	// Only one goroutine summons a given swamp at a time, so the swamp can
+	// never be created twice.
+	leaveSummon, err := h.enterSummon(ctx, swampName.Get())
+	if err != nil {
+		return nil, err
 	}
-	waiter.ready = true
-	waiter.cond.L.Unlock()
-
-	defer func() {
-		// Swamp véglegesítése után
-		waiter.cond.L.Lock()
-		waiter.ready = false
-		waiter.cond.Broadcast() // Értesítjük a többi várakozót
-		waiter.cond.L.Unlock()
-		// csökkentjük a várakozó goroutinok számát
-		atomic.AddInt32(&waiter.count, -1)
-		// ha nincs több várakozó goroutin, akkor töröljük a várakozó mapből a swampot
-		if atomic.LoadInt32(&waiter.count) == 0 {
-			h.summoningSwamps.Delete(swampName.Get())
-		}
-	}()
+	defer leaveSummon()
 
 	var swampObject swamp.Swamp
 

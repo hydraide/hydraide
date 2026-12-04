@@ -105,8 +105,8 @@ data as empty while the server was stopping.
   The summon now fails (`codes.Internal`, Go SDK `ErrCodeInternalDatabaseError`), the swamp is not
   kept in memory, and nothing writes to, compacts or deletes the file; every later call tries the
   load again, so a transient error heals by itself. The server logs `swamp files cannot be loaded`
-  with the swamp name and path. Torn writes after a crash are still recovered as before; only damage
-  that would leave the swamp empty and is not a torn last write is refused. An explicit `Destroy` of
+  with the swamp name and path. Torn writes after a crash are still recovered; damage of stored data is
+  refused (see the bit rot entry below). An explicit `Destroy` of
   such a swamp also fails; remove or restore the file by hand.
 - **A write could be lost when a swamp closed under it (pre-existing, at least since `v2.1.1` to
   `v3.19.11`):** a close only waited for the running calls when a delete had emptied the swamp. Any
@@ -165,6 +165,54 @@ data as empty while the server was stopping.
   before: a zero that an older version already dropped cannot be recovered and stays void until the
   key is written again. Downgrading stays possible: older servers read the new records and see the
   zero values as void, as they always did.
+
+- **A V1 swamp with a dangling link or a chunk removed during the load came up empty (in the
+  `v3.19.12` load fix above, unreleased):** the per-file open error looked like a missing swamp
+  folder. Only a missing folder is an empty swamp now; any per-file error refuses the swamp.
+- **A damaged stored block was dropped silently (pre-existing, `v3.19.9` to `v3.19.11`):** when a
+  complete block failed its checksum (bit rot) and other blocks still held live keys, the load
+  skipped that block and rewrote the file without it, so older values or deleted keys could come
+  back. Such a swamp is now refused like an unreadable one. Only bytes that a crash during a write
+  leaves behind (zeros, a cut block, a block header whose body never reached the disk) are still
+  dropped. An operator can recover a refused swamp deliberately with `v2.SalvageFile`, which keeps
+  a backup and lists what it dropped; nothing runs it automatically.
+- **Compaction dropped a damaged stored block silently (pre-existing, `v3.19.9` to `v3.19.11`;
+  earlier versions not checked):**
+  the compaction on close, `CompactSwamp`, `hydraidectl compact` and the V2 format migration
+  rewrote a file from the blocks they could read and skipped a block that failed its checksum,
+  so older values or deleted keys could come back. They now refuse to rewrite such a file: it
+  stays as it is, the server logs the damaged region, `CompactSwamp` fails with `Internal`, and
+  the hydraidectl commands list the file as failed and continue with the others. Writes keep
+  working until the next load, which refuses the swamp.
+- **Two crash leftovers locked a swamp for good (in the `v3.19.12` load fix above, unreleased):** a
+  first block whose header reached the disk with a zero-filled body (power loss on XFS/ext4), and a
+  new file cut between its header and its swamp name. Both hold no data and now load as an empty
+  swamp; the cut-name file is recreated on the first write.
+- **Lost write on swamps with a zero write interval when flushes overlapped (pre-existing, at least
+  since `v2.1.1`, the oldest tag in this repository, to `v3.19.11`):** with a zero write interval
+  every save writes to disk at once, from its own call. Two such writes could run side by side and
+  reach the file in the other order than they took their changes: a delete of a key written after
+  the key's new value. The value stayed correct in memory, so nothing showed until the swamp was
+  closed (idle close, shutdown, explicit close) and loaded again: the acknowledged value was gone, or
+  a write that should have updated the key reported it as new. The writes of one swamp now run one
+  after the other; a save still returns only once its change is on disk.
+- **Two live copies of one swamp after a close (pre-existing, at least since `v2.1.1` to
+  `v3.19.11`):** the guard that lets only one call load a swamp at a time could let two calls in at
+  once when several calls asked for a swamp that had just closed (idle close, explicit close, a
+  restart). Both loaded the swamp and both used their own copy. Writes into one copy were
+  acknowledged and later missing; a delete that emptied one copy removed the swamp's file and folder
+  under the other, whose next flush then failed with `cannot initialize swamp file writer ... no such
+  file or directory` and lost its changes, and deleted keys could come back. Any write interval was
+  affected; most likely under many concurrent calls to one swamp. The guard is fixed, and a writer
+  now recreates a missing folder before it creates the swamp file.
+- **Data race at shutdown (pre-existing, at least since `v2.1.1` to `v3.19.11`):** marking the
+  server as shutting down replaced the subscriber lists while running calls read them. No data loss
+  was seen from it; the lists are now cleared in place.
+- **Go SDK `ProfileSaveBatch`: one swamp the server could not open stopped the whole batch
+  (pre-existing, since the SDK `v3.0.0` `ProfileSaveBatch`):** the server's delete step stops at the
+  first such swamp after deleting the stale fields of the earlier ones, and the SDK then returned an
+  error and saved none of the profiles. The failing swamp is now reported through the iterator and
+  not saved; every other swamp is cleaned up and saved. Needs the SDK patch release.
 
 ## What users should do
 

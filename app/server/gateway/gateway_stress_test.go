@@ -148,10 +148,12 @@ func TestGateway_StressSoak(t *testing.T) {
 }
 
 // TestGateway_StressSmoke is a few seconds of the soak workload with a fixed
-// seed, a quick check of the harness. It still fails in roughly one run out
+// seed, a quick check of the harness. It used to fail in roughly one run out
 // of 5-10 (also on main f45ee23): right after a racing GracefulStop and
-// restart, a buffered swamp logs "cannot initialize swamp file writer ...
-// no such file or directory" and loses or resurrects a key.
+// restart, a buffered swamp logged "cannot initialize swamp file writer ...
+// no such file or directory" and lost or resurrected a key. The cause was a
+// second live instance of the swamp from a broken summon gate (PLAN 6.18,
+// hydra.TestSummonSwamp_OneSummonPerNameEvenAfterAWaiterLeft).
 func TestGateway_StressSmoke(t *testing.T) {
 	// Not run by default: a run is not deterministic (goroutine scheduling
 	// decides the interleaving) and the soak still finds open bugs, see the
@@ -983,11 +985,10 @@ func (h *stressHarness) chaosClose(r *rand.Rand) {
 		return
 	}
 	if sw.kind == stressKindZero && !h.zeroClose {
-		// Known open bug (TestGateway_Stress_ZeroIntervalSetDeleteWithCloseKeepsWrites):
-		// explicit closes racing Set/Delete on a zero write interval swamp
-		// lose acknowledged writes within seconds. Until it is fixed, zero
-		// interval swamps are only closed by idle eviction and shutdown;
-		// HYDRAIDE_STRESS_ZERO_CLOSE=1 closes them explicitly again.
+		// Zero interval swamps were left out of the explicit closes while
+		// TestGateway_Stress_ZeroIntervalSetDeleteWithCloseKeepsWrites was
+		// open (fixed in PLAN 6.17: overlapping flushes wrote in the wrong
+		// order); HYDRAIDE_STRESS_ZERO_CLOSE=1 closes them explicitly too.
 		return
 	}
 	_ = h.call("chaos close "+sw.name, func(gw Gateway) error {
@@ -2201,9 +2202,15 @@ func TestGateway_Stress_PushRacingEmptyingSliceDelete(t *testing.T) {
 // closes, or with a buffered write interval, stays clean for minutes. Seen
 // with 2 workers and Set + Delete only; no in-memory swamp, no shutdown
 // needed (the loss shows up inside a phase).
+//
+// Cause (PLAN 6.17): two zero-interval flushes of one swamp ran side by side
+// and a delete marker reached the file after the key's re-created value; the
+// close + reload showed it. Fixed by serialising the flushes
+// (swamp.TestZeroWriteInterval_ConcurrentFlushesKeepBatchOrder). Kept as an
+// env-gated soak check: a run takes 30 s and is not deterministic.
 func TestGateway_Stress_ZeroIntervalSetDeleteWithCloseKeepsWrites(t *testing.T) {
 	if os.Getenv("HYDRAIDE_STRESS_REPRO") != "1" {
-		t.Skip("repro: zero write interval + explicit swamp Close + Set/Delete loses acknowledged writes")
+		t.Skip("soak check (fixed, PLAN 6.17): zero write interval + explicit swamp Close + Set/Delete keeps acknowledged writes; HYDRAIDE_STRESS_REPRO=1 runs it")
 	}
 	t.Setenv("HYDRAIDE_STRESS_KINDS", "zero")
 	t.Setenv("HYDRAIDE_STRESS_OPS", "Set,Delete")
