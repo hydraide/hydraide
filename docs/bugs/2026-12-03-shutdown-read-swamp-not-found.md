@@ -149,6 +149,23 @@ data as empty while the server was stopping.
   first block whose header reached the disk with a zero-filled body (power loss on XFS/ext4), and a
   new file cut between its header and its swamp name. Both hold no data and now load as an empty
   swamp; the cut-name file is recreated on the first write.
+- **Lost write on swamps with a zero write interval when flushes overlapped (pre-existing, at least
+  since `v2.1.1`, the oldest tag in this repository, to `v3.19.11`):** with a zero write interval
+  every save writes to disk at once, from its own call. Two such writes could run side by side and
+  reach the file in the other order than they took their changes: a delete of a key written after
+  the key's new value. The value stayed correct in memory, so nothing showed until the swamp was
+  closed (idle close, shutdown, explicit close) and loaded again: the acknowledged value was gone, or
+  a write that should have updated the key reported it as new. The writes of one swamp now run one
+  after the other; a save still returns only once its change is on disk.
+- **Two live copies of one swamp after a close (pre-existing, at least since `v2.1.1` to
+  `v3.19.11`):** the guard that lets only one call load a swamp at a time could let two calls in at
+  once when several calls asked for a swamp that had just closed (idle close, explicit close, a
+  restart). Both loaded the swamp and both used their own copy. Writes into one copy were
+  acknowledged and later missing; a delete that emptied one copy removed the swamp's file and folder
+  under the other, whose next flush then failed with `cannot initialize swamp file writer ... no such
+  file or directory` and lost its changes, and deleted keys could come back. Any write interval was
+  affected; most likely under many concurrent calls to one swamp. The guard is fixed, and a writer
+  now recreates a missing folder before it creates the swamp file.
 - **Go SDK `ProfileSaveBatch`: one swamp the server could not open stopped the whole batch
   (pre-existing, since the SDK `v3.0.0` `ProfileSaveBatch`):** the server's delete step stops at the
   first such swamp after deleting the stale fields of the earlier ones, and the SDK then returned an

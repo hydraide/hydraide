@@ -213,6 +213,46 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       `TestInlineCompaction_RefusesBitRotKeepsWrites`, `cmd.TestMigrateFileV2Format_RefusesBitRot`,
       `cmd.TestCompactSwamp_RefusesBitRot` (all fail on the old code); torn-tail guards
       `v2.TestCompact_TornTailStillCompacts`, `cmd.TestMigrateFileV2Format_TornTailStillMigrates`.
+- [x] 6.17 (soak F5) Zero write interval swamp + explicit `Close` racing `Set`/`Delete` lost acknowledged writes.
+      Cause (pre-existing, same on `main`, at least since `server/v2.1.1`): concurrent flushes of one swamp
+      were never serialised. The "already writing" check in `fileWriterHandler` returned only from its inner
+      closure, so every zero-interval `Save` ran its own flush next to the others. A flush that took a delete
+      marker from the write buffer and was slow to reach the chronicler (flush slot, chronicler lock) wrote it
+      AFTER a later flush wrote the re-created key's value: the file replayed insert, delete. Memory was right,
+      so only the reload after a close showed it. Fix: `flushMu` serialises every flush from `TakeAll` through
+      `Write` + `Sync` (waits instead of skipping, so a zero-interval `Save` still returns with its value on
+      disk); `finishClose` holds it from its last flush through the chronicler close. Lock order flushMu,
+      flush slot, chronicler lock, treasure guards; no caller holds a guard or `s.mu` when it flushes. Test
+      `swamp.TestZeroWriteInterval_ConcurrentFlushesKeepBatchOrder` (hook between `TakeAll` and `Write`,
+      deterministic, fails on the old code); the soak repro `TestGateway_Stress_ZeroIntervalSetDeleteWithCloseKeepsWrites`
+      passes (seed 61, failed in 4-6 s before). The allow-listed "file pointer callback failed" line is benign
+      (chronicler v2 sets the file name under the guard before the callback) and stays allow-listed.
+- [x] 6.18 (soak F6) A buffered swamp's writer found its folder gone ("cannot initialize swamp file writer ... no
+      such file or directory"), the flush was dropped, keys went missing or came back.
+      Cause (pre-existing, same on `main`, at least since `server/v2.1.1`): `SummonSwamp`'s per-name gate (a
+      `sync.Cond` in `summoningSwamps`) deleted itself from the map when its waiter count hit 0, but only
+      summoners that waited raised the count and every summoner lowered it. With one summoner inside and exactly
+      one waiting, the first one's exit removed the gate while the second went in; a third created a new gate
+      and ran next to it. When the swamp had just closed, both created and handed out an instance: two live
+      instances of one swamp. Writes into the replaced one were acknowledged and never seen again; its
+      auto-destroy (an emptying `Uint32SliceDelete`/`Delete`) removed the file and the hash folders under the
+      other one, whose lazily opened writer then failed with ENOENT; its closed event dropped the other one
+      from the map. Evidence: temporary instrumentation (a `Swap` at the map store logging a replaced live
+      instance) fired in 5 of 15 smoke runs on the old gate (phase 2, right after a racing restart, swamp
+      `stress-buf/realm/sw-0`); both ENOENT failures of those runs were on that swamp's file right after it.
+      Fix: `enterSummon` (a refcounted per-name gate with a one-token channel under `summonGatesMu`; the last
+      user removes it; a summoner waiting for it still honours ctx). Hardening: `ensureWriter` creates the
+      file's folder before it creates a new file, and the "cannot initialize swamp file writer" error names
+      the swamp and the number of treasures that are not on disk. The folder step also covers a second way to
+      lose the folder: hash folders are shared, and another swamp's destroy (`cleanupEmptyFolders`) can remove
+      a shared folder that is empty between a summon and its first, lazy write. A failed flush is not retried:
+      the transient cause (a folder removed under a live writer) is gone at the root and self-heals now; what
+      remains (permission, disk full, I/O error) is persistent, would fail every retry too, and is logged as an
+      error with the swamp and the lost count. Tests `hydra.TestSummonSwamp_OneSummonPerNameEvenAfterAWaiterLeft`
+      (hook inside the gate, deterministic, fails on the old code), `chronicler.TestV2Write_RecreatesAMissingFolder`
+      (fails on the old code); `TestPhantomEmptyBeaconRace` now closes its swamps (their tickers recreated the
+      folder during the TempDir cleanup). Smoke 15/15 clean on the fixed gate with the instrumentation still in and the
+      folder hardening left out (old gate: 5/15 failed).
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -246,3 +286,5 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.10: `SalvageFile` in the chronicler v2 package | `v2.SalvageFile(path, maxBlockSize)` in `chronicler/v2` (the storage-format package) | It needs only the reader, the region rules and `CompactFromIndex`, no chronicler state; a hydraidectl command can call it without a chronicler. |
 | 2026-12-04 | 6.11: every rewrite path applies the Load rule | The V1 to V2 migrator is not changed | It writes a new V2 file from V1 data and only reads it back to verify the keys; it never rewrites a V2 file from the skipping walk. The read-only walkers (explorer scanner, hydraidectl inspect/stats) do not rewrite either. |
 | 2026-12-04 | 6.11: a close must still finish without data loss | After a refused compaction the chronicler stops inline compaction for the rest of that session (`damageFound`); `ForceCompaction` still tries | Every inline retry would read the whole file and fail the same way on each Write. The file keeps all writes; the next Load refuses the swamp (6.10) and `SalvageFile` is the way back. |
+| 2026-12-04 | 6.17: suspects were the zero-interval try-lock skipping a flush, `SaveFunction` releasing the guard, writes landing during the close drain, the refused file pointer callback, summoners reloading early | The cause was concurrent flushes writing in the wrong order; the flushes now wait for each other instead of skipping | The "try-lock" never skipped anything (it returned only from its closure); skipping would also break the zero-interval promise that `Save` returns with its value on disk. The file pointer callback error stays allow-listed: chronicler v2 sets the file name under the guard before the callback, so nothing depends on it. |
+| 2026-12-04 | 6.18: likely a destroyed instance's folder cleanup running after the next instance's `MkdirAll` | The destroy belonged to a second live instance of the same swamp, created by a broken summon gate; fixed in hydra's summon, plus `ensureWriter` recreating the folder | Destroy and the map removal were already ordered for one instance; only a second, parallel instance could remove the folder under a live one. A writer that cannot write logs loudly instead of retrying (reasons in 6.18). |
