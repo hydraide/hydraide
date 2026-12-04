@@ -34,6 +34,13 @@ import (
 // All methods are designed for use in embedded systems, persistent layers,
 // and modular storage engines.
 
+// ErrFolderNotExist is returned (wrapped) by GetAllFileContents when the
+// folder itself does not exist. Only this error means "no data": a file inside
+// the folder that cannot be opened (a dangling symlink, a file removed between
+// the listing and the open) also wraps fs.ErrNotExist, but the folder exists
+// and may hold data, so callers must not treat that as an empty folder.
+var ErrFolderNotExist = errors.New("folder does not exist")
+
 type Filesystem interface {
 	// CreateFolder creates the given folder path if it doesn't already exist.
 	CreateFolder(folderPath string) error
@@ -368,7 +375,9 @@ func (fs *filesystem) GetFile(filePath string) ([][]byte, error) {
 //
 // A file that cannot be opened or read (permission, I/O error, too many open
 // files) fails the whole call: its data may be intact, and skipping it would
-// hand the caller an incomplete swamp. A file that reads but does not
+// hand the caller an incomplete swamp. Only a missing folder returns
+// ErrFolderNotExist; a per-file open error never does, even when it wraps
+// fs.ErrNotExist. A file that reads but does not
 // decompress or parse is still skipped: SaveFile rewrites files in place, so
 // that is a torn write whose content is gone. Subfolders are skipped.
 func (fs *filesystem) GetAllFileContents(folderPath string, excludedFiles ...string) (map[string][][]byte, error) {
@@ -390,6 +399,9 @@ func (fs *filesystem) GetAllFileContents(folderPath string, excludedFiles ...str
 	// Read all entries in the folder
 	files, err := os.ReadDir(folderPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrFolderNotExist, err)
+		}
 		return nil, err
 	}
 

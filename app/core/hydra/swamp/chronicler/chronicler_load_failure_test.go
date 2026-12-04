@@ -319,3 +319,83 @@ func TestLoadFailure_V1_UnreadableChunk(t *testing.T) {
 		}
 	}
 }
+
+// A chunk file that cannot be opened because it does not exist (a dangling
+// symlink, a file removed between the folder listing and the open) wraps
+// fs.ErrNotExist like a missing folder does. Only the missing folder is an
+// empty swamp: this swamp folder holds data, so the load must fail and a
+// destroy must keep every file.
+func TestLoadFailure_V1_DanglingChunkLink(t *testing.T) {
+	swampPath := filepath.Join(t.TempDir(), "v1-dangling")
+	newV1 := func() Chronicler {
+		c := New(swampPath, 250*1024, 10, filesystem.New(), metadata.New(swampPath))
+		c.CreateDirectoryIfNotExists()
+		return c
+	}
+	chron := newV1()
+	var batch []treasure.Treasure
+	for i := 0; i < 10; i++ {
+		batch = append(batch, makeTrendizzLikeTreasure(fmt.Sprintf("v1-%02d.hu", i), i))
+	}
+	chron.Write(batch)
+
+	dangling := filepath.Join(swampPath, "zz-dangling-chunk")
+	if err := os.Symlink(filepath.Join(swampPath, "does-not-exist"), dangling); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	entries, err := os.ReadDir(swampPath)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			files = append(files, filepath.Join(swampPath, e.Name()))
+		}
+	}
+	if len(files) < 2 {
+		t.Fatalf("precondition: expected a chunk file and the link, got %v", files)
+	}
+
+	chron = newV1()
+	bc := beacon.New()
+	if err := chron.Load(bc); !errors.Is(err, ErrSwampLoadFailed) {
+		t.Fatalf("expected ErrSwampLoadFailed, got %v", err)
+	}
+	if bc.Count() != 0 {
+		t.Fatalf("a failed load must load nothing, got %d", bc.Count())
+	}
+	chron.Write([]treasure.Treasure{makeTrendizzLikeTreasure("new.hu", 1)})
+	chron.Destroy()
+	for _, f := range files {
+		if _, err := os.Lstat(f); err != nil {
+			t.Fatalf("a V1 swamp file must survive a destroy after a failed load: %v", err)
+		}
+	}
+
+	// Without the dangling link every key loads again.
+	if err := os.Remove(dangling); err != nil {
+		t.Fatalf("remove link: %v", err)
+	}
+	chron = newV1()
+	bc = beacon.New()
+	if err := chron.Load(bc); err != nil {
+		t.Fatalf("load after removing the link: %v", err)
+	}
+	if bc.Count() != 10 {
+		t.Fatalf("expected the 10 keys back, got %d", bc.Count())
+	}
+}
+
+// A swamp folder that does not exist is still an empty swamp, not an error.
+func TestLoad_V1_MissingFolderIsEmpty(t *testing.T) {
+	swampPath := filepath.Join(t.TempDir(), "v1-never-written")
+	c := New(swampPath, 250*1024, 10, filesystem.New(), metadata.New(swampPath))
+	bc := beacon.New()
+	if err := c.Load(bc); err != nil {
+		t.Fatalf("a missing folder must load as an empty swamp: %v", err)
+	}
+	if bc.Count() != 0 {
+		t.Fatalf("expected an empty swamp, got %d", bc.Count())
+	}
+}
