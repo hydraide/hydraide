@@ -94,6 +94,21 @@ data as empty while the server was stopping.
   hold their swamp, Heartbeat and the telemetry methods are served; new swamp reads get
   `Unavailable`.
 
+## Related fixes in `v3.19.12`
+
+- **A swamp file that could not be read came up as an empty swamp (pre-existing; V1 engine since at
+  least `v2.1.1`, V2 engine since `v3.0.0`, to `v3.19.11`):** when the `.hyd` file could not be
+  opened (permission, I/O error), had an invalid header, a corrupt block or an entry that does not
+  decode, the load only logged the error and the swamp started empty. Reads answered "no data", and
+  a write followed by a delete that emptied the swamp deleted the file with all its data. Since
+  `v3.19.9` the load repair also rewrote a file in which no valid block was left as an empty file.
+  The summon now fails (`codes.Internal`, Go SDK `ErrCodeInternalDatabaseError`), the swamp is not
+  kept in memory, and nothing writes to, compacts or deletes the file; every later call tries the
+  load again, so a transient error heals by itself. The server logs `swamp files cannot be loaded`
+  with the swamp name and path. Torn writes after a crash are still recovered as before; only damage
+  that would leave the swamp empty and is not a torn last write is refused. An explicit `Destroy` of
+  such a swamp also fails; remove or restore the file by hand.
+
 ## What users should do
 
 Upgrade the server to `v3.19.11`. No SDK upgrade and no data repair are needed: the bug changed

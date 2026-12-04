@@ -149,9 +149,11 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
 
 Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release, each on PÃ©ter's yes.
 
-- [ ] 6.1 `Load` failure must never look like an empty swamp: a `.hyd` that cannot be read (open error, corrupt
+- [x] 6.1 `Load` failure must never look like an empty swamp: a `.hyd` that cannot be read (open error, corrupt
       index, partial load) makes the summon fail with an error (gateway `Internal`), the file stays untouched,
       and no close/destroy path can delete it. Tests: unreadable file, corrupt file, truncated file.
+      Done in 287e7de: `Chronicler.Load` returns `ErrSwampLoadFailed`, hydra uses `swamp.Open` and does not store
+      the swamp, a chronicler whose load failed never writes, compacts or deletes the file.
 - [ ] 6.2 Every close path (`Close`, idle eviction, hydra GracefulStop) waits for active vigils before the flush,
       not only for emptied swamps, without a new deadlock or an unbounded shutdown. Test: a write holding a vigil
       across a close is not lost.
@@ -181,3 +183,4 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-03 | 1b.7: deterministic test | A `beforeWait` test hook field on the vigil struct (nil in production) | The window between the count check and `Wait` cannot be hit reliably from outside; the hook makes the test fail on every run of the old code. |
 | 2026-12-03 | 1b.8: a stale `Destroy` returns `false` | It returns whether the close path destroyed the swamp: `true` when the close found it emptied and destroyed it, `false` when it flushed | Returning `false` after a destroy would make the gateway summon a new empty swamp only to destroy it again. Also supersedes the 1b.2 row: an explicit `Destroy` that arrives while `DestroyIfEmpty` drains no longer takes the teardown over; it waits and reports the outcome. |
 | 2026-12-03 | 1b.9: every close that finds the swamp empty destroys it | Only a swamp emptied by a delete in this instance (`emptiedByDelete`); only those closes wait for the vigils | `Load` leaves a swamp empty when it cannot read its file (open or index error, logged only), so a count of 0 alone would let a close delete a file full of data. A never-written swamp and every swamp without a delete keep the old close (no file, no vigil wait). Pre-existing empty files (all keys deleted by an older version) are not removed. |
+| 2026-12-04 | 6.1: a partial load is fatal | Torn-write recovery kept: skipped damage is fatal only when no live entry is left and the damage is not a torn last block write (all zeros, or one block cut short at EOF). A swamp with live entries left after skipping damage still loads (file rewritten from the valid blocks), as since v3.19.9. V1 chunk files that read but do not decompress stay skipped; open/read errors are fatal | A crash during a block write is normal and must not lock the swamp; middle damage that keeps data was the intentional design of cbca836/fd3ff30. An explicit `Destroy` of an unreadable swamp now fails with `Internal` too (summon refuses); the file has to be removed by hand. |
