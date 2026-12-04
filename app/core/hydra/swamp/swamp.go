@@ -1124,6 +1124,12 @@ type swamp struct {
 
 	valueBeaconASC  beacon.Beacon // ordered list of the Treasures by the ascendant Value field
 	valueBeaconDESC beacon.Beacon // ordered list of the Treasures by the descendant Value field
+	// valueBeaconType is the value BeaconType the value beacon pair is sorted
+	// by (BeaconTypeKey = not built yet). Every value type shares that one
+	// pair, so the incremental maintenance re-sorts with this type, and a read
+	// with another value type re-sorts the pair first (buildBeacon). Written
+	// under beaconBuildMu, read lock-free on the buildBeacon fast path.
+	valueBeaconType atomic.Int32
 
 	// -------------------  the following fields are used for the unordered list -------------------
 	// treasuresWaitingForWriter just the key of the treasures that are waiting for the writer to write them to the chroniclerInterface
@@ -2150,8 +2156,10 @@ func (s *swamp) GetBeacon(beaconType BeaconType, order BeaconOrder) beacon.Beaco
 			return s.updateTimeBeaconASC
 		}
 		return s.updateTimeBeaconDESC
-	case BeaconTypeValueInt64, BeaconTypeValueFloat64, BeaconTypeValueString:
-		s.buildBeacon(s.valueBeaconASC, s.valueBeaconDESC, BeaconTypeValueInt64)
+	case BeaconTypeValueUint8, BeaconTypeValueUint16, BeaconTypeValueUint32, BeaconTypeValueUint64,
+		BeaconTypeValueInt8, BeaconTypeValueInt16, BeaconTypeValueInt32, BeaconTypeValueInt64,
+		BeaconTypeValueFloat32, BeaconTypeValueFloat64, BeaconTypeValueString:
+		s.buildBeacon(s.valueBeaconASC, s.valueBeaconDESC, beaconType)
 		if order == IndexOrderAsc {
 			return s.valueBeaconASC
 		}
@@ -2399,6 +2407,10 @@ func (s *swamp) SaveFunction(t treasure.Treasure, guardID guard.ID) treasure.Tre
 			if t.GetExpirationTime() != 0 {
 				s.addToExpirationTimeBeacon(t)
 			}
+		}
+		if !t.IsContentTypeChanged() {
+			// the content-type branch above already re-filed it everywhere
+			s.refileChangedSortKeys(t)
 		}
 
 		// the treasure is modified, we need to add it to the swamp and write it to the chroniclerInterface
@@ -3702,12 +3714,75 @@ func (s *swamp) treasuresForBeacon(bc BeaconType) map[string]treasure.Treasure {
 	}
 }
 
+// isValueBeaconType reports whether bc sorts by the treasure's content. All
+// value types share the valueBeaconASC/DESC pair.
+func isValueBeaconType(bc BeaconType) bool {
+	switch bc {
+	case BeaconTypeValueUint8, BeaconTypeValueUint16, BeaconTypeValueUint32, BeaconTypeValueUint64,
+		BeaconTypeValueInt8, BeaconTypeValueInt16, BeaconTypeValueInt32, BeaconTypeValueInt64,
+		BeaconTypeValueFloat32, BeaconTypeValueFloat64, BeaconTypeValueString:
+		return true
+	default:
+		return false
+	}
+}
+
+// sortBeaconBy sorts one beacon with the comparator of the beacon type. It is
+// the only beacon type -> comparator mapping: buildBeacon and every incremental
+// maintenance path use it, so an incrementally maintained beacon stays in the
+// order a fresh build gives. (The value maintenance used to re-sort with the
+// int64 comparator whatever the index type was.)
+func sortBeaconBy(b beacon.Beacon, bc BeaconType, order BeaconOrder) error {
+	sortBy := func(asc, desc func() error) error {
+		if order == IndexOrderDesc {
+			return desc()
+		}
+		return asc()
+	}
+	switch bc {
+	case BeaconTypeCreationTime:
+		return sortBy(b.SortByCreationTimeAsc, b.SortByCreationTimeDesc)
+	case BeaconTypeUpdateTime:
+		return sortBy(b.SortByUpdateTimeAsc, b.SortByUpdateTimeDesc)
+	case BeaconTypeExpirationTime:
+		return sortBy(b.SortByExpirationTimeAsc, b.SortByExpirationTimeDesc)
+	case BeaconTypeValueUint8:
+		return sortBy(b.SortByValueUint8ASC, b.SortByValueUint8DESC)
+	case BeaconTypeValueUint16:
+		return sortBy(b.SortByValueUint16ASC, b.SortByValueUint16DESC)
+	case BeaconTypeValueUint32:
+		return sortBy(b.SortByValueUint32ASC, b.SortByValueUint32DESC)
+	case BeaconTypeValueUint64:
+		return sortBy(b.SortByValueUint64ASC, b.SortByValueUint64DESC)
+	case BeaconTypeValueInt8:
+		return sortBy(b.SortByValueInt8ASC, b.SortByValueInt8DESC)
+	case BeaconTypeValueInt16:
+		return sortBy(b.SortByValueInt16ASC, b.SortByValueInt16DESC)
+	case BeaconTypeValueInt32:
+		return sortBy(b.SortByValueInt32ASC, b.SortByValueInt32DESC)
+	case BeaconTypeValueInt64:
+		return sortBy(b.SortByValueInt64ASC, b.SortByValueInt64DESC)
+	case BeaconTypeValueFloat32:
+		return sortBy(b.SortByValueFloat32ASC, b.SortByValueFloat32DESC)
+	case BeaconTypeValueFloat64:
+		return sortBy(b.SortByValueFloat64ASC, b.SortByValueFloat64DESC)
+	case BeaconTypeValueString:
+		return sortBy(b.SortByValueStringASC, b.SortByValueStringDESC)
+	default: // BeaconTypeKey
+		return sortBy(b.SortByKeyAsc, b.SortByKeyDesc)
+	}
+}
+
 func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, bc BeaconType) {
 
-	// Fast path: both already built. Safe without the lock because a beacon is
-	// published as initialized ONLY after it is fully populated+sorted below,
-	// so an observed initialized==1 always implies a populated beacon.
-	if beaconASC.IsInitialized() && beaconDESC.IsInitialized() {
+	isValue := isValueBeaconType(bc)
+
+	// Fast path: both already built (for a value beacon: for this value type).
+	// Safe without the lock because a beacon is published as initialized ONLY
+	// after it is fully populated+sorted below, so an observed initialized==1
+	// always implies a populated beacon.
+	if beaconASC.IsInitialized() && beaconDESC.IsInitialized() &&
+		(!isValue || BeaconType(s.valueBeaconType.Load()) == bc) {
 		return
 	}
 
@@ -3721,47 +3796,30 @@ func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, b
 	s.beaconBuildMu.Lock()
 	defer s.beaconBuildMu.Unlock()
 
+	if isValue && BeaconType(s.valueBeaconType.Load()) != bc {
+		// The value pair is shared by every value type: a pair already built
+		// for another type holds the same treasures in that type's order.
+		// Re-sort it for this type; the incremental maintenance follows the
+		// recorded type from now on.
+		s.valueBeaconType.Store(int32(bc))
+		if beaconASC.IsInitialized() {
+			if err := sortBeaconBy(beaconASC, bc, IndexOrderAsc); err != nil {
+				slog.Error("failed to re-sort valueBeaconASC for another value type", "swamp", s.GetName().Get(), "error", err)
+			}
+		}
+		if beaconDESC.IsInitialized() {
+			if err := sortBeaconBy(beaconDESC, bc, IndexOrderDesc); err != nil {
+				slog.Error("failed to re-sort valueBeaconDESC for another value type", "swamp", s.GetName().Get(), "error", err)
+			}
+		}
+	}
+
 	if !beaconASC.IsInitialized() {
 		beaconASC.PushManyFromMap(s.treasuresForBeacon(bc))
-		var err error
-		switch bc {
-		case BeaconTypeCreationTime:
-			err = beaconASC.SortByCreationTimeAsc()
-		case BeaconTypeUpdateTime:
-			err = beaconASC.SortByUpdateTimeAsc()
-		case BeaconTypeExpirationTime:
-			err = beaconASC.SortByExpirationTimeAsc()
-		case BeaconTypeValueUint8:
-			err = beaconASC.SortByValueUint8ASC()
-		case BeaconTypeValueUint16:
-			err = beaconASC.SortByValueUint16ASC()
-		case BeaconTypeValueUint32:
-			err = beaconASC.SortByValueUint32ASC()
-		case BeaconTypeValueUint64:
-			err = beaconASC.SortByValueUint64ASC()
-		case BeaconTypeValueInt8:
-			err = beaconASC.SortByValueInt8ASC()
-		case BeaconTypeValueInt16:
-			err = beaconASC.SortByValueInt16ASC()
-		case BeaconTypeValueInt32:
-			err = beaconASC.SortByValueInt32ASC()
-		case BeaconTypeValueInt64:
-			err = beaconASC.SortByValueInt64ASC()
-		case BeaconTypeValueFloat32:
-			err = beaconASC.SortByValueFloat32ASC()
-		case BeaconTypeValueFloat64:
-			err = beaconASC.SortByValueFloat64ASC()
-		case BeaconTypeValueString:
-			err = beaconASC.SortByValueStringASC()
-		case BeaconTypeKey:
-			err = beaconASC.SortByKeyAsc()
-		default:
-			err = beaconASC.SortByKeyAsc()
-		}
-		if err != nil {
+		if err := sortBeaconBy(beaconASC, bc, IndexOrderAsc); err != nil {
 			// Leave it unpublished (initialized stays false) so a later build
 			// retries; do NOT publish a half-built beacon.
-			slog.Error("failed to sort keyBeaconASC", "error", err)
+			slog.Error("failed to sort beaconASC", "error", err)
 		} else {
 			beaconASC.SetInitialized(true)
 		}
@@ -3769,50 +3827,56 @@ func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, b
 
 	if !beaconDESC.IsInitialized() {
 		beaconDESC.PushManyFromMap(s.treasuresForBeacon(bc))
-		var err error
-		switch bc {
-		case BeaconTypeCreationTime:
-			err = beaconDESC.SortByCreationTimeDesc()
-		case BeaconTypeUpdateTime:
-			err = beaconDESC.SortByUpdateTimeDesc()
-		case BeaconTypeExpirationTime:
-			err = beaconDESC.SortByExpirationTimeDesc()
-		case BeaconTypeValueUint8:
-			err = beaconDESC.SortByValueUint8DESC()
-		case BeaconTypeValueUint16:
-			err = beaconDESC.SortByValueUint16DESC()
-		case BeaconTypeValueUint32:
-			err = beaconDESC.SortByValueUint32DESC()
-		case BeaconTypeValueUint64:
-			err = beaconDESC.SortByValueUint64DESC()
-		case BeaconTypeValueInt8:
-			err = beaconDESC.SortByValueInt8DESC()
-		case BeaconTypeValueInt16:
-			err = beaconDESC.SortByValueInt16DESC()
-		case BeaconTypeValueInt32:
-			err = beaconDESC.SortByValueInt32DESC()
-		case BeaconTypeValueInt64:
-			err = beaconDESC.SortByValueInt64DESC()
-		case BeaconTypeValueFloat32:
-			err = beaconDESC.SortByValueFloat32DESC()
-		case BeaconTypeValueFloat64:
-			err = beaconDESC.SortByValueFloat64DESC()
-		case BeaconTypeValueString:
-			err = beaconDESC.SortByValueStringDESC()
-		case BeaconTypeKey:
-			err = beaconDESC.SortByKeyDesc()
-		default:
-			err = beaconDESC.SortByKeyDesc()
-		}
-		if err != nil {
+		if err := sortBeaconBy(beaconDESC, bc, IndexOrderDesc); err != nil {
 			// Leave it unpublished (initialized stays false) so a later build
 			// retries; do NOT publish a half-built beacon.
-			slog.Error("failed to sort keyBeaconDESC", "error", err)
+			slog.Error("failed to sort beaconDESC", "error", err)
 		} else {
 			beaconDESC.SetInitialized(true)
 		}
 	}
 
+}
+
+// refileChangedSortKeys re-files an existing treasure in the beacons whose
+// sort key it changed in place (content, ModifiedAt, CreatedAt). The beacons
+// hold the treasure object, so without a re-sort a changed value or time kept
+// its old position until the beacon was rebuilt. A content type change and an
+// ExpirationTime change are handled by SaveFunction itself. Same lock as
+// addTreasureToBeacons (see there).
+func (s *swamp) refileChangedSortKeys(t treasure.Treasure) {
+	contentChanged := t.IsContentChanged()
+	modifiedAtChanged := t.IsModifiedAtChanged()
+	createdAtChanged := t.IsCreatedAtChanged()
+	if !contentChanged && !modifiedAtChanged && !createdAtChanged {
+		return
+	}
+
+	s.beaconBuildMu.Lock()
+	defer s.beaconBuildMu.Unlock()
+
+	key := t.GetKey()
+	if contentChanged && s.valueBeaconASC.IsInitialized() {
+		// delete first: the beacon may hold another object for this key, and
+		// Add keeps an existing key's object
+		s.valueBeaconASC.Delete(key)
+		s.valueBeaconDESC.Delete(key)
+		s.addToValueBeacon(t)
+	}
+	if modifiedAtChanged && s.updateTimeBeaconASC.IsInitialized() {
+		s.updateTimeBeaconASC.Delete(key)
+		s.updateTimeBeaconDESC.Delete(key)
+		if t.GetModifiedAt() != 0 {
+			s.addToUpdateTimeBeacon(t)
+		}
+	}
+	if createdAtChanged && s.creationTimeBeaconASC.IsInitialized() {
+		s.creationTimeBeaconASC.Delete(key)
+		s.creationTimeBeaconDESC.Delete(key)
+		if t.GetCreatedAt() != 0 {
+			s.addToCreationTimeBeacon(t)
+		}
+	}
 }
 
 func (s *swamp) addToKeyBeacon(treasureInterface treasure.Treasure) {
@@ -3895,15 +3959,15 @@ func (s *swamp) addToValueBeacon(treasureInterface treasure.Treasure) {
 	if !s.valueBeaconASC.IsInitialized() {
 		return
 	}
+	// sort with the value type the pair was built for, as buildBeacon does
+	bc := BeaconType(s.valueBeaconType.Load())
 	s.valueBeaconASC.Add(treasureInterface)
-	err := s.valueBeaconASC.SortByValueInt64ASC()
-	if err != nil {
-		slog.Error("failed to sort valueIntBeaconASC", "error", err)
+	if err := sortBeaconBy(s.valueBeaconASC, bc, IndexOrderAsc); err != nil {
+		slog.Error("failed to sort valueBeaconASC", "error", err)
 	}
 	s.valueBeaconDESC.Add(treasureInterface)
-	err = s.valueBeaconDESC.SortByValueInt64DESC()
-	if err != nil {
-		slog.Error("failed to sort valueIntBeaconDESC", "error", err)
+	if err := sortBeaconBy(s.valueBeaconDESC, bc, IndexOrderDesc); err != nil {
+		slog.Error("failed to sort valueBeaconDESC", "error", err)
 	}
 }
 
