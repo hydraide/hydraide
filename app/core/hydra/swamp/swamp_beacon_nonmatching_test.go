@@ -78,12 +78,8 @@ func orderName(order BeaconOrder) string {
 
 // orderedLen returns the length of the ordered slice of a value beacon (the
 // slice a failed build used to grow on every read).
-func orderedLen(sw Swamp, order BeaconOrder) int {
-	s := sw.(*swamp)
-	if order == IndexOrderDesc {
-		return len(s.valueBeaconDESC.CloneOrderedTreasures(false))
-	}
-	return len(s.valueBeaconASC.CloneOrderedTreasures(false))
+func orderedLen(sw Swamp, bc BeaconType, order BeaconOrder) int {
+	return len(sw.(*swamp).GetBeacon(bc, order).CloneOrderedTreasures(false))
 }
 
 // TestValueBeacon_NonMatchingValuesHaveOneOrder (6.20): a value index over
@@ -121,7 +117,7 @@ func TestValueBeacon_NonMatchingValuesHaveOneOrder(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				for _, order := range []BeaconOrder{IndexOrderAsc, IndexOrderDesc} {
 					_ = beaconKeys(t, sw, tc.bc, order)
-					if l := orderedLen(sw, order); l != n {
+					if l := orderedLen(sw, tc.bc, order); l != n {
 						t.Fatalf("read %d %s: ordered beacon holds %d rows, want %d", i, orderName(order), l, n)
 					}
 				}
@@ -144,7 +140,7 @@ func TestValueBeacon_NonMatchingValuesHaveOneOrder(t *testing.T) {
 			for _, order := range []BeaconOrder{IndexOrderAsc, IndexOrderDesc} {
 				step := "incremental " + orderName(order)
 				assertNonMatchingOrder(t, step, beaconKeys(t, sw, tc.bc, order), nonMatching, values, order)
-				if l := orderedLen(sw, order); l != n {
+				if l := orderedLen(sw, tc.bc, order); l != n {
 					t.Fatalf("%s: ordered beacon holds %d rows, want %d", step, l, n)
 				}
 			}
@@ -289,15 +285,15 @@ func TestBeacons_DeleteWaitsForABuild(t *testing.T) {
 	for k, v := range values {
 		saveValue(t, sw, tc, k, v)
 	}
-	s.valueBeaconType.Store(int32(tc.bc))
+	p := s.valueIndex(tc.bc)
 
-	inTheMiddleOfABuild(t, s, s.valueBeaconASC, s.valueBeaconDESC, tc.bc, func() {
+	inTheMiddleOfABuild(t, s, p.asc, p.desc, tc.bc, func() {
 		if err := sw.DeleteTreasure("c", false); err != nil {
 			t.Errorf("DeleteTreasure: %v", err)
 		}
 	})
 	delete(values, "c")
 
-	assertOrder(t, "asc", beaconOrderKeys(s.valueBeaconASC), expectedOrder(values, IndexOrderAsc))
-	assertOrder(t, "desc", beaconOrderKeys(s.valueBeaconDESC), expectedOrder(values, IndexOrderDesc))
+	assertOrder(t, "asc", beaconOrderKeys(p.asc), expectedOrder(values, IndexOrderAsc))
+	assertOrder(t, "desc", beaconOrderKeys(p.desc), expectedOrder(values, IndexOrderDesc))
 }

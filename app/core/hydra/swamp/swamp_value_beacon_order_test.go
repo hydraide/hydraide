@@ -15,7 +15,7 @@ import (
 
 // newBeaconOrderTestSwamp opens a persisted swamp under t.TempDir() with a long
 // write interval and idle timeout, so only the beacon logic is exercised.
-func newBeaconOrderTestSwamp(t *testing.T, swampID string) Swamp {
+func newBeaconOrderTestSwamp(t testing.TB, swampID string) Swamp {
 	t.Helper()
 	swampName := name.New().Sanctuary("beacon-order").Realm("value").Swamp(swampID)
 	hashPath := swampName.GetFullHashPath(t.TempDir(), dataLossIslandID, dataLossMaxDepth, dataLossMaxFolders)
@@ -178,10 +178,10 @@ func TestValueBeacon_ZeroValueSortsLikeABuild(t *testing.T) {
 	}
 }
 
-// TestValueBeacon_ReadWithAnotherValueTypeResorts: every value type shares one
+// TestValueBeacon_ReadWithAnotherValueTypeResorts: every value type shared one
 // beacon pair. A read with a second value type got the order of the type the
 // pair was first built with (here: int8, whose getter fails on uint8 content,
-// so that order is arbitrary).
+// so that order is arbitrary). Each type has its own pair now (6.27).
 func TestValueBeacon_ReadWithAnotherValueTypeResorts(t *testing.T) {
 	tc := valueTypeCases()[0] // uint8
 	sw := newBeaconOrderTestSwamp(t, "type-switch")
@@ -192,7 +192,7 @@ func TestValueBeacon_ReadWithAnotherValueTypeResorts(t *testing.T) {
 	_ = beaconKeys(t, sw, BeaconTypeValueInt8, IndexOrderAsc)
 	assertOrder(t, "uint8 asc", beaconKeys(t, sw, BeaconTypeValueUint8, IndexOrderAsc), expectedOrder(values, IndexOrderAsc))
 	assertOrder(t, "uint8 desc", beaconKeys(t, sw, BeaconTypeValueUint8, IndexOrderDesc), expectedOrder(values, IndexOrderDesc))
-	// incremental maintenance follows the type of the last build
+	// the insert is filed in each built type's index in that type's order
 	saveValue(t, sw, tc, "h", 1)
 	values["h"] = 1
 	assertOrder(t, "uint8 after insert", beaconKeys(t, sw, BeaconTypeValueUint8, IndexOrderAsc), expectedOrder(values, IndexOrderAsc))

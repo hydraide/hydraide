@@ -1122,14 +1122,13 @@ type swamp struct {
 	updateTimeBeaconASC      beacon.Beacon // ordered list of the Treasures by the ascendant UpdatedAt field
 	updateTimeBeaconDESC     beacon.Beacon // ordered list of the Treasures by the descendant UpdatedAt field
 
-	valueBeaconASC  beacon.Beacon // ordered list of the Treasures by the ascendant Value field
-	valueBeaconDESC beacon.Beacon // ordered list of the Treasures by the descendant Value field
-	// valueBeaconType is the value BeaconType the value beacon pair is sorted
-	// by (BeaconTypeKey = not built yet). Every value type shares that one
-	// pair, so the incremental maintenance re-sorts with this type, and a read
-	// with another value type re-sorts the pair first (buildBeacon). Written
-	// under beaconBuildMu, read lock-free on the buildBeacon fast path.
-	valueBeaconType atomic.Int32
+	// valueIndexes holds one ASC/DESC index pair per value type, created on
+	// the first read by that type (valueIndex) and kept up by the incremental
+	// maintenance once built. A slot stays nil, costing no memory, for a type
+	// nobody reads by. (Every value type used to share one pair, re-sorted by
+	// a read with another type: a reader of one type could get the order of
+	// another, and inserts were sorted by the last type read.)
+	valueIndexes [valueIndexSlots]atomic.Pointer[indexPair]
 
 	// -------------------  the following fields are used for the unordered list -------------------
 	// treasuresWaitingForWriter just the key of the treasures that are waiting for the writer to write them to the chroniclerInterface
@@ -1264,11 +1263,6 @@ func newSwamp(name name.Name, closeAfterIdle time.Duration, filesystemSettings *
 	s.updateTimeBeaconASC.SetIsOrdered(true)
 	s.updateTimeBeaconDESC = beacon.New()
 	s.updateTimeBeaconDESC.SetIsOrdered(true)
-
-	s.valueBeaconASC = beacon.New()
-	s.valueBeaconASC.SetIsOrdered(true)
-	s.valueBeaconDESC = beacon.New()
-	s.valueBeaconDESC.SetIsOrdered(true)
 
 	// create beacon for the treasuresWaitingForWriter
 	s.treasuresWaitingForWriter = beacon.New()
@@ -2159,11 +2153,12 @@ func (s *swamp) GetBeacon(beaconType BeaconType, order BeaconOrder) beacon.Beaco
 	case BeaconTypeValueUint8, BeaconTypeValueUint16, BeaconTypeValueUint32, BeaconTypeValueUint64,
 		BeaconTypeValueInt8, BeaconTypeValueInt16, BeaconTypeValueInt32, BeaconTypeValueInt64,
 		BeaconTypeValueFloat32, BeaconTypeValueFloat64, BeaconTypeValueString:
-		s.buildBeacon(s.valueBeaconASC, s.valueBeaconDESC, beaconType)
+		p := s.valueIndex(beaconType)
+		s.buildBeacon(p.asc, p.desc, beaconType)
 		if order == IndexOrderAsc {
-			return s.valueBeaconASC
+			return p.asc
 		}
-		return s.valueBeaconDESC
+		return p.desc
 	case BeaconTypeKey:
 		s.buildBeacon(s.keyBeaconASC, s.keyBeaconDESC, BeaconTypeKey)
 		if order == IndexOrderAsc {
@@ -3179,7 +3174,8 @@ func (s *swamp) CloneAndDeleteMatchingTreasures(beaconType BeaconType, order Bea
 	case BeaconTypeValueUint8, BeaconTypeValueUint16, BeaconTypeValueUint32, BeaconTypeValueUint64,
 		BeaconTypeValueInt8, BeaconTypeValueInt16, BeaconTypeValueInt32, BeaconTypeValueInt64,
 		BeaconTypeValueFloat32, BeaconTypeValueFloat64, BeaconTypeValueString:
-		s.buildBeacon(s.valueBeaconASC, s.valueBeaconDESC, beaconType)
+		p := s.valueIndex(beaconType)
+		s.buildBeacon(p.asc, p.desc, beaconType)
 	default:
 		return nil, false, errors.New("unsupported beacon type for ShiftMatching")
 	}
@@ -3547,8 +3543,12 @@ func (s *swamp) deleteTreasureFromBeacons(key string) {
 	s.deleteTreasureIfBeaconInitialized(s.updateTimeBeaconDESC, key)
 	s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconASC, key)
 	s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconDESC, key)
-	s.deleteTreasureIfBeaconInitialized(s.valueBeaconASC, key)
-	s.deleteTreasureIfBeaconInitialized(s.valueBeaconDESC, key)
+	for i := range s.valueIndexes {
+		if p := s.valueIndexes[i].Load(); p != nil {
+			s.deleteTreasureIfBeaconInitialized(p.asc, key)
+			s.deleteTreasureIfBeaconInitialized(p.desc, key)
+		}
+	}
 
 }
 
@@ -3654,15 +3654,19 @@ func (s *swamp) findInExpirationTimeBeacon(order BeaconOrder, from int32, limit 
 // findInValueBeacon - find the treasures in the valueIntBeaconASC or valueIntBeaconDESC slice
 // Build the two indexes if they are not exists or the indexes are empty
 func (s *swamp) findInValueBeacon(order BeaconOrder, bc BeaconType, from int32, limit int32) ([]treasure.Treasure, error) {
-	s.buildBeacon(s.valueBeaconASC, s.valueBeaconDESC, bc)
+	if !isValueBeaconType(bc) {
+		return nil, errors.New("not a value beacon type")
+	}
+	p := s.valueIndex(bc)
+	s.buildBeacon(p.asc, p.desc, bc)
 	switch order {
 	case IndexOrderAsc:
-		return s.valueBeaconASC.GetManyFromOrderPosition(&beacon.OrderPosition{
+		return p.asc.GetManyFromOrderPosition(&beacon.OrderPosition{
 			From:  int(from),
 			Limit: int(limit),
 		})
 	case IndexOrderDesc:
-		return s.valueBeaconDESC.GetManyFromOrderPosition(&beacon.OrderPosition{
+		return p.desc.GetManyFromOrderPosition(&beacon.OrderPosition{
 			From:  int(from),
 			Limit: int(limit),
 		})
@@ -3712,8 +3716,8 @@ func (s *swamp) treasuresForBeacon(bc BeaconType) map[string]treasure.Treasure {
 	}
 }
 
-// isValueBeaconType reports whether bc sorts by the treasure's content. All
-// value types share the valueBeaconASC/DESC pair.
+// isValueBeaconType reports whether bc sorts by the treasure's content. Each
+// value type has its own index pair (valueIndex).
 func isValueBeaconType(bc BeaconType) bool {
 	switch bc {
 	case BeaconTypeValueUint8, BeaconTypeValueUint16, BeaconTypeValueUint32, BeaconTypeValueUint64,
@@ -3731,6 +3735,7 @@ func isValueBeaconType(bc BeaconType) bool {
 // order a fresh build gives. (The value maintenance used to re-sort with the
 // int64 comparator whatever the index type was.)
 func sortBeaconBy(b beacon.Beacon, bc BeaconType, order BeaconOrder) error {
+	indexReordered()
 	sortBy := func(asc, desc func() error) error {
 		if order == IndexOrderDesc {
 			return desc()
@@ -3773,14 +3778,10 @@ func sortBeaconBy(b beacon.Beacon, bc BeaconType, order BeaconOrder) error {
 
 func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, bc BeaconType) {
 
-	isValue := isValueBeaconType(bc)
-
-	// Fast path: both already built (for a value beacon: for this value type).
-	// Safe without the lock because a beacon is published as initialized ONLY
-	// after it is fully populated+sorted below, so an observed initialized==1
-	// always implies a populated beacon.
-	if beaconASC.IsInitialized() && beaconDESC.IsInitialized() &&
-		(!isValue || BeaconType(s.valueBeaconType.Load()) == bc) {
+	// Fast path: both already built. Safe without the lock because a beacon
+	// is published as initialized ONLY after it is fully populated+sorted
+	// below, so an observed initialized==1 always implies a populated beacon.
+	if beaconASC.IsInitialized() && beaconDESC.IsInitialized() {
 		return
 	}
 
@@ -3793,24 +3794,6 @@ func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, b
 	// the swamp still holds N treasures.
 	s.beaconBuildMu.Lock()
 	defer s.beaconBuildMu.Unlock()
-
-	if isValue && BeaconType(s.valueBeaconType.Load()) != bc {
-		// The value pair is shared by every value type: a pair already built
-		// for another type holds the same treasures in that type's order.
-		// Re-sort it for this type; the incremental maintenance follows the
-		// recorded type from now on.
-		s.valueBeaconType.Store(int32(bc))
-		if beaconASC.IsInitialized() {
-			if err := sortBeaconBy(beaconASC, bc, IndexOrderAsc); err != nil {
-				slog.Error("failed to re-sort valueBeaconASC for another value type", "swamp", s.GetName().Get(), "error", err)
-			}
-		}
-		if beaconDESC.IsInitialized() {
-			if err := sortBeaconBy(beaconDESC, bc, IndexOrderDesc); err != nil {
-				slog.Error("failed to re-sort valueBeaconDESC for another value type", "swamp", s.GetName().Get(), "error", err)
-			}
-		}
-	}
 
 	// A beacon left unpublished by an earlier failed sort still holds the rows
 	// that build pushed; PushManyFromMap appends, so without the Reset every
@@ -3843,30 +3826,164 @@ func (s *swamp) buildBeacon(beaconASC beacon.Beacon, beaconDESC beacon.Beacon, b
 
 }
 
-// refileExpirationTime re-files a treasure whose ExpirationTime moved (e.g.
-// via PatchTreasures meta) in the expiration-time beacon: drop the stale entry
-// and re-add it under the new sort key, unless the new value is 0 ("never
-// expires"), in which case it stays removed. Same lock as addTreasureToBeacons
-// (see there): without it the re-file could land between the ASC and DESC
-// halves of a build, and its Add into the not yet built DESC half marked that
-// half initialized with one row, so the build skipped it and every
-// descending read returned one treasure.
-func (s *swamp) refileExpirationTime(t treasure.Treasure) {
-	s.beaconBuildMu.Lock()
-	defer s.beaconBuildMu.Unlock()
-	s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconASC, t.GetKey())
-	s.deleteTreasureIfBeaconInitialized(s.expirationTimeBeaconDESC, t.GetKey())
-	if t.GetExpirationTime() != 0 {
-		s.addToExpirationTimeBeacon(t)
+// indexPair is the ASC and the DESC index of one beacon type.
+type indexPair struct {
+	asc  beacon.Beacon
+	desc beacon.Beacon
+}
+
+func newIndexPair() *indexPair {
+	p := &indexPair{asc: beacon.New(), desc: beacon.New()}
+	p.asc.SetIsOrdered(true)
+	p.desc.SetIsOrdered(true)
+	return p
+}
+
+// valueIndexSlots is the number of value beacon types, one valueIndexes slot each.
+const valueIndexSlots = int(BeaconTypeValueString-BeaconTypeValueUint8) + 1
+
+// valueIndex returns the index pair of value type bc (isValueBeaconType),
+// creating it unbuilt on the first use; buildBeacon builds it.
+func (s *swamp) valueIndex(bc BeaconType) *indexPair {
+	slot := &s.valueIndexes[bc-BeaconTypeValueUint8]
+	if p := slot.Load(); p != nil {
+		return p
+	}
+	p := newIndexPair()
+	if slot.CompareAndSwap(nil, p) {
+		return p
+	}
+	return slot.Load()
+}
+
+// indexReorderTestHook is a test-only injection point: it fires whenever an
+// index is sorted whole (sortBeaconBy, AddAndSort).
+// Production leaves it unset.
+var indexReorderTestHook atomic.Pointer[func()]
+
+func indexReordered() {
+	if h := indexReorderTestHook.Load(); h != nil {
+		(*h)()
 	}
 }
 
-// refileChangedSortKeys re-files an existing treasure in the beacons whose
-// sort key it changed in place (content, ModifiedAt, CreatedAt). The beacons
-// hold the treasure object, so without a re-sort a changed value or time kept
-// its old position until the beacon was rebuilt. A content type change and an
-// ExpirationTime change are handled by SaveFunction itself. Same lock as
-// addTreasureToBeacons (see there).
+// indexCompares holds the comparator of every beacon type and order, the
+// order sortBeaconBy sorts with, for checking a single entry ([type][0] ascending, [type][1] descending).
+var indexCompares = func() (c [BeaconTypeValueString + 1][2]beacon.Compare) {
+	set := func(bc BeaconType, cmpFor func(desc bool) beacon.Compare) {
+		c[bc][0], c[bc][1] = cmpFor(false), cmpFor(true)
+	}
+	set(BeaconTypeKey, beacon.CompareKey)
+	set(BeaconTypeCreationTime, beacon.CompareCreatedAt)
+	set(BeaconTypeUpdateTime, beacon.CompareModifiedAt)
+	set(BeaconTypeExpirationTime, beacon.CompareExpirationTime)
+	set(BeaconTypeValueUint8, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentUint8, d) })
+	set(BeaconTypeValueUint16, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentUint16, d) })
+	set(BeaconTypeValueUint32, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentUint32, d) })
+	set(BeaconTypeValueUint64, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentUint64, d) })
+	set(BeaconTypeValueInt8, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentInt8, d) })
+	set(BeaconTypeValueInt16, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentInt16, d) })
+	set(BeaconTypeValueInt32, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentInt32, d) })
+	set(BeaconTypeValueInt64, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentInt64, d) })
+	set(BeaconTypeValueFloat32, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentFloat32, d) })
+	set(BeaconTypeValueFloat64, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentFloat64, d) })
+	set(BeaconTypeValueString, func(d bool) beacon.Compare { return beacon.CompareValue(treasure.Treasure.GetContentString, d) })
+	return c
+}()
+
+func compareFor(bc BeaconType, order BeaconOrder) beacon.Compare {
+	if order == IndexOrderDesc {
+		return indexCompares[bc][1]
+	}
+	return indexCompares[bc][0]
+}
+
+// insertIntoIndex files a new treasure in each built half of an index pair
+// and re-sorts that half whole, in one locked step (beacon.AddAndSort), so a
+// concurrent reader never sees it appended out of order. A binary-searched
+// insert is not used: it is not safe while other writers change their live
+// objects before they save them (see beacon.InOrder). The caller holds
+// beaconBuildMu (see addTreasureToBeacons).
+func insertIntoIndex(asc, desc beacon.Beacon, bc BeaconType, t treasure.Treasure) {
+	for _, half := range indexHalves(asc, desc) {
+		if !half.b.IsInitialized() {
+			continue
+		}
+		indexReordered()
+		half.b.AddAndSort(t, compareFor(bc, half.order))
+	}
+}
+
+type indexHalf struct {
+	b     beacon.Beacon
+	order BeaconOrder
+}
+
+func indexHalves(asc, desc beacon.Beacon) [2]indexHalf {
+	return [2]indexHalf{{asc, IndexOrderAsc}, {desc, IndexOrderDesc}}
+}
+
+// refileInIndex keeps an existing treasure in order in each built half of an
+// index pair after its sort key may have changed in place, or drops it when
+// it no longer belongs there (inIndex false: its time became 0). An entry
+// still in order with its neighbours stays put at O(log n) cost
+// (beacon.InOrder); only a half where it is out of order, missing, or held as
+// another object is re-sorted whole. The caller holds beaconBuildMu.
+func refileInIndex(asc, desc beacon.Beacon, bc BeaconType, t treasure.Treasure, inIndex bool) {
+	key := t.GetKey()
+	for _, half := range indexHalves(asc, desc) {
+		if !half.b.IsInitialized() {
+			continue
+		}
+		if !inIndex {
+			half.b.Delete(key)
+			continue
+		}
+		filed, inOrder := half.b.InOrder(t, compareFor(bc, half.order))
+		if filed && inOrder {
+			continue
+		}
+		if !filed {
+			// missing, or another object for the key: AddAndSort keeps an
+			// existing key's object, so drop it first
+			half.b.Delete(key)
+			indexReordered()
+			half.b.AddAndSort(t, compareFor(bc, half.order))
+			continue
+		}
+		if err := sortBeaconBy(half.b, bc, half.order); err != nil {
+			slog.Error("failed to sort index after a re-file", "beaconType", bc, "error", err)
+		}
+	}
+}
+
+// refileExpirationTime re-files a treasure whose ExpirationTime moved (e.g.
+// via PatchTreasures meta) in the expiration-time beacon, unless the new
+// value is 0 ("never expires"), in which case it leaves it. Same lock as
+// addTreasureToBeacons (see there): without it the re-file could land between
+// the ASC and DESC halves of a build, and its Add into the not yet built DESC
+// half marked that half initialized with one row, so the build skipped it and
+// every descending read returned one treasure.
+func (s *swamp) refileExpirationTime(t treasure.Treasure) {
+	s.beaconBuildMu.Lock()
+	defer s.beaconBuildMu.Unlock()
+	refileInIndex(s.expirationTimeBeaconASC, s.expirationTimeBeaconDESC, BeaconTypeExpirationTime, t, t.GetExpirationTime() != 0)
+}
+
+// refileChangedSortKeys keeps an existing treasure in order in the indexes
+// whose sort key it may have changed in place (content, ModifiedAt,
+// CreatedAt). The indexes hold the treasure object, so without this a changed
+// value or time kept its old position until the index was rebuilt. A content
+// type change and an ExpirationTime change are handled by SaveFunction itself.
+// Same lock as addTreasureToBeacons (see there).
+//
+// The change flags of a treasure stay set after its first change, so this
+// runs on every later save of it too, and the mutation is already in the
+// object the indexes hold, so the old sort key cannot be read back. Each
+// index therefore checks the entry against its neighbours: one whose key did
+// not change (or still fits) stays put at O(log n) cost; only an index where
+// it is out of order is re-sorted. (Each such save used to delete, add and
+// re-sort every built index of the swamp whole.)
 func (s *swamp) refileChangedSortKeys(t treasure.Treasure) {
 	contentChanged := t.IsContentChanged()
 	modifiedAtChanged := t.IsModifiedAtChanged()
@@ -3878,119 +3995,44 @@ func (s *swamp) refileChangedSortKeys(t treasure.Treasure) {
 	s.beaconBuildMu.Lock()
 	defer s.beaconBuildMu.Unlock()
 
-	key := t.GetKey()
-	if contentChanged && s.valueBeaconASC.IsInitialized() {
-		// delete first: the beacon may hold another object for this key, and
-		// Add keeps an existing key's object
-		s.valueBeaconASC.Delete(key)
-		s.valueBeaconDESC.Delete(key)
-		s.addToValueBeacon(t)
-	}
-	if modifiedAtChanged && s.updateTimeBeaconASC.IsInitialized() {
-		s.updateTimeBeaconASC.Delete(key)
-		s.updateTimeBeaconDESC.Delete(key)
-		if t.GetModifiedAt() != 0 {
-			s.addToUpdateTimeBeacon(t)
+	if contentChanged {
+		for i := range s.valueIndexes {
+			if p := s.valueIndexes[i].Load(); p != nil {
+				refileInIndex(p.asc, p.desc, BeaconTypeValueUint8+BeaconType(i), t, true)
+			}
 		}
 	}
-	if createdAtChanged && s.creationTimeBeaconASC.IsInitialized() {
-		s.creationTimeBeaconASC.Delete(key)
-		s.creationTimeBeaconDESC.Delete(key)
-		if t.GetCreatedAt() != 0 {
-			s.addToCreationTimeBeacon(t)
-		}
+	if modifiedAtChanged {
+		refileInIndex(s.updateTimeBeaconASC, s.updateTimeBeaconDESC, BeaconTypeUpdateTime, t, t.GetModifiedAt() != 0)
+	}
+	if createdAtChanged {
+		refileInIndex(s.creationTimeBeaconASC, s.creationTimeBeaconDESC, BeaconTypeCreationTime, t, t.GetCreatedAt() != 0)
 	}
 }
 
 func (s *swamp) addToKeyBeacon(treasureInterface treasure.Treasure) {
-	// check if the index is already built
-	// if not, then we don't need to add the treasures to the index
-	if !s.keyBeaconASC.IsInitialized() {
-		return
-	}
-	s.keyBeaconASC.Add(treasureInterface)
-	err := s.keyBeaconASC.SortByKeyAsc()
-	if err != nil {
-		slog.Error("failed to sort keyBeaconASC", "error", err)
-	}
-	s.keyBeaconDESC.Add(treasureInterface)
-	err = s.keyBeaconDESC.SortByKeyDesc()
-	if err != nil {
-		slog.Error("failed to sort keyBeaconDESC", "error", err)
-	}
+	insertIntoIndex(s.keyBeaconASC, s.keyBeaconDESC, BeaconTypeKey, treasureInterface)
 }
 
-// addToCreationTimeBeacon - add the treasures to the creationTimeBeaconASC and creationTimeBeaconDESC slices if the treasure
-// is not already in the slices
 func (s *swamp) addToCreationTimeBeacon(treasureInterface treasure.Treasure) {
-	// check if the index is already built
-	// if not, then we don't need to add the treasures to the index
-	if !s.creationTimeBeaconASC.IsInitialized() {
-		return
-	}
-	s.creationTimeBeaconASC.Add(treasureInterface)
-	err := s.creationTimeBeaconASC.SortByCreationTimeAsc()
-	if err != nil {
-		slog.Error("failed to sort creationTimeBeaconASC", "error", err)
-	}
-	s.creationTimeBeaconDESC.Add(treasureInterface)
-	err = s.creationTimeBeaconDESC.SortByCreationTimeDesc()
-	if err != nil {
-		slog.Error("failed to sort creationTimeBeaconDESC", "error", err)
-	}
+	insertIntoIndex(s.creationTimeBeaconASC, s.creationTimeBeaconDESC, BeaconTypeCreationTime, treasureInterface)
 }
+
 func (s *swamp) addToUpdateTimeBeacon(treasureInterface treasure.Treasure) {
-	// check if the index is already built
-	// if not, then we don't need to add the treasures to the index
-	if !s.updateTimeBeaconASC.IsInitialized() {
-		return
-	}
-	s.updateTimeBeaconASC.Add(treasureInterface)
-	err := s.updateTimeBeaconASC.SortByUpdateTimeAsc()
-	if err != nil {
-		slog.Error("failed to sort updateTimeBeaconASC", "error", err)
-	}
-	s.updateTimeBeaconDESC.Add(treasureInterface)
-	err = s.updateTimeBeaconDESC.SortByUpdateTimeDesc()
-	if err != nil {
-		slog.Error("failed to sort updateTimeBeaconDESC", "error", err)
-	}
-
+	insertIntoIndex(s.updateTimeBeaconASC, s.updateTimeBeaconDESC, BeaconTypeUpdateTime, treasureInterface)
 }
+
 func (s *swamp) addToExpirationTimeBeacon(treasureInterface treasure.Treasure) {
-	// check if the index is already built
-	// if not, then we don't need to add the treasures to the index
-	if !s.expirationTimeBeaconASC.IsInitialized() {
-		return
-	}
-	s.expirationTimeBeaconASC.Add(treasureInterface)
-	err := s.expirationTimeBeaconASC.SortByExpirationTimeAsc()
-	if err != nil {
-		slog.Error("failed to sort expirationTimeBeaconASC", "error", err)
-	}
-
-	s.expirationTimeBeaconDESC.Add(treasureInterface)
-	err = s.expirationTimeBeaconDESC.SortByExpirationTimeDesc()
-	if err != nil {
-		slog.Error("failed to sort expirationTimeBeaconDESC", "error", err)
-	}
-
+	insertIntoIndex(s.expirationTimeBeaconASC, s.expirationTimeBeaconDESC, BeaconTypeExpirationTime, treasureInterface)
 }
+
+// addToValueBeacon files the treasure in the index of every value type that
+// was read by (each in its own order).
 func (s *swamp) addToValueBeacon(treasureInterface treasure.Treasure) {
-	// check if the index is already built
-	// if not, then we don't need to add the treasures to the index
-	if !s.valueBeaconASC.IsInitialized() {
-		return
-	}
-	// sort with the value type the pair was built for, as buildBeacon does
-	bc := BeaconType(s.valueBeaconType.Load())
-	s.valueBeaconASC.Add(treasureInterface)
-	if err := sortBeaconBy(s.valueBeaconASC, bc, IndexOrderAsc); err != nil {
-		slog.Error("failed to sort valueBeaconASC", "error", err)
-	}
-	s.valueBeaconDESC.Add(treasureInterface)
-	if err := sortBeaconBy(s.valueBeaconDESC, bc, IndexOrderDesc); err != nil {
-		slog.Error("failed to sort valueBeaconDESC", "error", err)
+	for i := range s.valueIndexes {
+		if p := s.valueIndexes[i].Load(); p != nil {
+			insertIntoIndex(p.asc, p.desc, BeaconTypeValueUint8+BeaconType(i), treasureInterface)
+		}
 	}
 }
 

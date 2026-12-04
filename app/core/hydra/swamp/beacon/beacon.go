@@ -118,6 +118,13 @@ type Beacon interface {
 	//    is set to maintain an ordered list.
 	Add(d treasure.Treasure)
 
+	// InOrder reports whether the beacon holds the object d and whether that
+	// entry is still in order by compare (see sorted.go).
+	InOrder(d treasure.Treasure, compare Compare) (filed bool, inOrder bool)
+
+	// AddAndSort adds d and sorts by compare in one locked step (see sorted.go).
+	AddAndSort(d treasure.Treasure, compare Compare)
+
 	// Get retrieves a treasure object from the beacon's internal data structures based on
 	// a provided unique key. The function ensures thread-safety by acquiring a read transaction
 	// to prevent concurrent write operations.
@@ -1773,7 +1780,8 @@ func (b *beacon) SortByUpdateTimeDesc() error {
 // Values are read once per sort (one treasure lock each, not one per
 // comparison); cmp.Compare orders a float NaN before every other value, so the
 // float order is a strict weak ordering too. The sort is stable, so equal
-// values keep their positions across the incremental re-sorts.
+// values keep their positions across the incremental re-sorts. CompareValue
+// (sorted.go) is the same order for checking a single entry.
 func sortByValue[T cmp.Ordered](b *beacon, get func(treasure.Treasure) (T, error), desc bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
