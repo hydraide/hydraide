@@ -126,6 +126,17 @@ data as empty while the server was stopping.
   reached an instance that was already torn down. Each call now releases its mark exactly once (the
   handler destroys the emptied swamp after its release), and the count never goes below zero; a
   release without a matching start is logged with a stack trace.
+- **A value equal to its type's zero value lost its type after a reload (pre-existing, since the
+  first open-source release `2.0.7` to `v3.19.11`, V1 and V2 engines):** a treasure holding `0` in
+  any integer or float type, `false`, an empty string, an empty byte slice or an empty uint32 slice
+  was written to disk without its value (gob leaves zero values out of a record), and after the
+  swamp closed and loaded again it came back as a void treasure: the key existed, but `Get` returned
+  no typed value, a value filter such as "counter == 0" no longer matched, and in a value-ordered
+  index the key had no value to sort by. An increment still worked (it treats a void value as 0). New
+  writes now keep the type and the zero value. Records written by older versions load exactly as
+  before: a zero that an older version already dropped cannot be recovered and stays void until the
+  key is written again. Downgrading stays possible: older servers read the new records and see the
+  zero values as void, as they always did.
 
 ## What users should do
 
