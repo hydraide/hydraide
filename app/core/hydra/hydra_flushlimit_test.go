@@ -50,7 +50,7 @@ func TestGracefulStop_FullFlushLimiterFinishes(t *testing.T) {
 
 	stopped := make(chan struct{})
 	go func() {
-		h.(*hydra).gracefulStopWithin(60*time.Second, 50*time.Second, 20*time.Millisecond)
+		h.(*hydra).gracefulStopWithin(60*time.Second, 50*time.Second, 20*time.Millisecond, gracefulStopVigilWait)
 		close(stopped)
 	}()
 
@@ -93,5 +93,5 @@ func TestGracefulStop_FullFlushLimiterFinishes(t *testing.T) {
 			t.Fatalf("swamp %d: %d treasures after reopen, want %d", i, got, perSwamp)
 		}
 	}
-	h2.(*hydra).gracefulStopWithin(30*time.Second, 20*time.Second, 20*time.Millisecond)
+	h2.(*hydra).gracefulStopWithin(30*time.Second, 20*time.Second, 20*time.Millisecond, gracefulStopVigilWait)
 }

@@ -108,9 +108,12 @@ func TestAutoDestroy_WriteDuringVigilDrainSurvives(t *testing.T) {
 			deleter.BeginVigil()
 			deleteDone := make(chan error, 1)
 			go func() {
-				// DeleteTreasure releases the deleter's vigil itself before it
-				// destroys the emptied swamp
-				deleteDone <- deleter.DeleteTreasure("old", false)
+				// the deleter releases its vigil, then destroys the emptied
+				// swamp (what the gateway does after an emptying delete)
+				err := deleter.DeleteTreasure("old", false)
+				deleter.CeaseVigil()
+				deleter.DestroyIfEmpty()
+				deleteDone <- err
 			}()
 
 			// the teardown flips closing first, then waits for our vigil

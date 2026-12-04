@@ -135,6 +135,10 @@ func shiftMatchingOneSwamp(ctx context.Context, g Gateway, in *hydrapb.ShiftMatc
 		return nil, false, status.Error(codes.Internal, fmt.Sprintf("hydra error: %s", err.Error()))
 	}
 
+	// the shift emptied the swamp: release the vigil and destroy it (capMu
+	// is already free, CloneAndDeleteMatchingTreasures released it)
+	destroyEmptiedAfterRelease(swampInterface, releaseVigil)
+
 	response := make([]*hydrapb.Treasure, 0, len(treasures))
 	for _, t := range treasures {
 		out := &hydrapb.Treasure{}

@@ -69,11 +69,13 @@ func TestShiftMatchingCap_EmptiedSwampWithCapWaiterDoesNotDeadlock(t *testing.T)
 	go func() {
 		defer close(firstDone)
 		sw.BeginVigil()
-		// releases its own vigil before the auto-destroy
 		shifted, _, err := sw.CloneAndDeleteMatchingTreasures(BeaconTypeKey, IndexOrderAsc, 10, matchAll, capNone, 100)
 		if err != nil || len(shifted) != 1 {
 			t.Errorf("shift: err=%v shifted=%d, want 1 shifted", err, len(shifted))
 		}
+		// releases its own vigil, then destroys the emptied swamp
+		sw.CeaseVigil()
+		sw.DestroyIfEmpty()
 	}()
 
 	// the auto-destroy now waits for the second caller's vigil
@@ -120,8 +122,11 @@ func TestDestroy_StaleInstanceClosedByDestroyIfEmptyIsNotTornDownAgain(t *testin
 	deleteDone := make(chan error, 1)
 	go func() {
 		sw.BeginVigil()
-		// releases its own vigil before the auto-destroy
-		deleteDone <- sw.DeleteTreasure("old", false)
+		err := sw.DeleteTreasure("old", false)
+		// releases its own vigil, then destroys the emptied swamp
+		sw.CeaseVigil()
+		sw.DestroyIfEmpty()
+		deleteDone <- err
 	}()
 	waitForClosing(t, sw)
 

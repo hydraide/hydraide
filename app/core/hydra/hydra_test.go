@@ -260,6 +260,8 @@ func TestHydra_SummonSwamp(t *testing.T) {
 		// töröljük a treasure-t a kulcsa alapján
 		err = swampInterface.DeleteTreasure("treasure-1", false)
 		assert.Nil(t, err, "should be nil")
+		// the caller destroys the emptied swamp (the gateway does the same)
+		swampInterface.DestroyIfEmpty()
 
 		// várunk egy kci kicsit, hogy a hydra törölje a treasure és a swampot is egyaránt
 		time.Sleep(100 * time.Millisecond)
@@ -325,8 +327,9 @@ func TestHydra_SummonSwamp(t *testing.T) {
 		assert.Nil(t, err, "CloneAndDeleteExpiredTreasures should succeed")
 		t.Logf("PHASE 3: shifted=%d, IsClosing=%v", len(shifted), summonedSwamp2.IsClosing())
 		assert.Equal(t, 1, len(shifted), "should shift 1 expired treasure")
-		// Gateway defer CeaseVigil
+		// Gateway: release the vigil, then destroy the emptied swamp
 		summonedSwamp2.CeaseVigil()
+		summonedSwamp2.DestroyIfEmpty()
 
 		// Small delay to let destroy finish
 		time.Sleep(200 * time.Millisecond)
@@ -401,6 +404,7 @@ func TestHydra_SummonSwamp(t *testing.T) {
 		assert.Nil(t, err)
 		t.Logf("PHASE 3: shifted=%d, IsClosing=%v", len(shifted), s3.IsClosing())
 		s3.CeaseVigil()
+		s3.DestroyIfEmpty()
 
 		time.Sleep(200 * time.Millisecond)
 
@@ -457,6 +461,7 @@ func TestHydra_SummonSwamp(t *testing.T) {
 		shifted, _ := s2.CloneAndDeleteExpiredTreasures(1000000000)
 		t.Logf("PHASE 2: shifted=%d, IsClosing=%v", len(shifted), s2.IsClosing())
 		s2.CeaseVigil()
+		s2.DestroyIfEmpty()
 
 		time.Sleep(100 * time.Millisecond)
 

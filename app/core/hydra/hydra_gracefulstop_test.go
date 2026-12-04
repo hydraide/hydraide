@@ -42,6 +42,9 @@ func (f *fakeCloseSwamp) Close() {
 	atomic.StoreInt32(&f.finished, 1)
 }
 
+// CloseWithVigilDeadline is what GracefulStop calls; the fake has no vigils.
+func (f *fakeCloseSwamp) CloseWithVigilDeadline(time.Time) { f.Close() }
+
 func addFakeSwamp(h *hydra, swampName string, before, after func()) *fakeCloseSwamp {
 	n := name.New().Sanctuary("test").Realm("gracefulstop").Swamp(swampName)
 	f := &fakeCloseSwamp{h: h, swampName: n, beforeRemove: before, afterRemove: after}
@@ -51,7 +54,7 @@ func addFakeSwamp(h *hydra, swampName string, before, after func()) *fakeCloseSw
 
 func runGracefulStop(h *hydra, budget, forceAfter time.Duration) time.Duration {
 	start := time.Now()
-	h.gracefulStopWithin(budget, forceAfter, 20*time.Millisecond)
+	h.gracefulStopWithin(budget, forceAfter, 20*time.Millisecond, gracefulStopVigilWait)
 	return time.Since(start)
 }
 

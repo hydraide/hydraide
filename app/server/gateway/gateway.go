@@ -1112,6 +1112,9 @@ func (g Gateway) ShiftByKeys(ctx context.Context, in *hydrapb.ShiftByKeysRequest
 		return nil, status.Error(codes.Internal, fmt.Sprintf("internal server error during shift operation: %s", err.Error()))
 	}
 
+	// the shift emptied the swamp: release the vigil and destroy it
+	destroyEmptiedAfterRelease(swampInterface, releaseVigil)
+
 	// Convert all treasures to the protobuf format
 	var response []*hydrapb.Treasure
 	for _, treasureInterface := range treasures {
@@ -1170,6 +1173,9 @@ func shiftExpiredOneSwamp(ctx context.Context, g Gateway, in *hydrapb.ShiftExpir
 	if err != nil {
 		return nil, status.Error(codes.Internal, fmt.Sprintf("hydra error: %s", err.Error()))
 	}
+
+	// the shift emptied the swamp: release the vigil and destroy it
+	destroyEmptiedAfterRelease(swampInterface, releaseVigil)
 
 	slog.Debug("ShiftExpiredTreasures completed",
 		"swamp", in.SwampName,

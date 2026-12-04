@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/hydraide/hydraide/app/core/hydra"
 	"github.com/hydraide/hydraide/app/core/hydra/swamp"
@@ -21,7 +22,9 @@ const summonForWriteMaxAttempts = 3
 
 // summonSwampForWrite summons a swamp for a MUTATING operation and hands it
 // back with an active vigil already held. The returned release func must be
-// deferred by the caller; it releases that vigil.
+// deferred by the caller; it releases that vigil. It releases it only once,
+// however often it is called, so a handler can release early (before
+// destroyEmptiedAfterRelease) and keep the deferred call.
 //
 // Why writes need this and reads do not:
 //
@@ -62,7 +65,9 @@ func summonSwampForWrite(ctx context.Context, hydraInterface hydra.Hydra, island
 		swampInterface.BeginVigil()
 
 		if !swampInterface.IsClosing() {
-			return swampInterface, swampInterface.CeaseVigil, nil
+			var once sync.Once
+			release := func() { once.Do(swampInterface.CeaseVigil) }
+			return swampInterface, release, nil
 		}
 
 		// The instance is on its way out and our write would be lost in it.
@@ -76,4 +81,23 @@ func summonSwampForWrite(ctx context.Context, hydraInterface hydra.Hydra, island
 		fmt.Sprintf("swamp %s kept closing across %d summon attempts, write not applied",
 			swampName.Get(), summonForWriteMaxAttempts))
 
+}
+
+// destroyEmptiedAfterRelease removes a swamp that a shift emptied. The swamp
+// never destroys itself inside a shift: that has to wait for every vigil,
+// and the handler still holds its own. So the handler's vigil is released
+// here first (releaseVigil is the idempotent release of summonSwampForWrite,
+// the handler's deferred call then does nothing), and DestroyIfEmpty then
+// waits for the other vigils, re-checks the count and destroys the swamp, or
+// closes it with a flush when a racing write landed meanwhile.
+//
+// Every BeginVigil of the handler thus has exactly one CeaseVigil. The old
+// shape released the handler's vigil inside the swamp and once more in the
+// handler's defer, which drove the count below zero.
+func destroyEmptiedAfterRelease(swampInterface swamp.Swamp, releaseVigil func()) {
+	if swampInterface.CountTreasures() != 0 {
+		return
+	}
+	releaseVigil()
+	swampInterface.DestroyIfEmpty()
 }

@@ -221,9 +221,12 @@ func TestDestroyIfEmpty_NeverEmptiedSwampKeepsWriteThatLandsDuringClose(t *testi
 	var shiftErr error
 	go func() {
 		defer close(shiftDone)
-		// the auto-destroy caller: its vigil is released inside the shift
+		// the auto-destroy caller: it releases its vigil after the shift,
+		// then destroys the (still) empty swamp
 		sw.BeginVigil()
 		_, shiftErr = sw.CloneAndDeleteExpiredTreasures(1)
+		sw.CeaseVigil()
+		sw.DestroyIfEmpty()
 	}()
 	waitForClosing(t, sw)
 

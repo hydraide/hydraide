@@ -285,6 +285,8 @@ type Swamp interface {
 	// Use-cases:
 	// 1. Handling time-sensitive tasks and actions that become valid or relevant after a certain amount of time has passed.
 	// 2. Automating scheduled operations, such as sending emails or notifications, based on expiration times.
+	//
+	// A swamp this call empties is not destroyed by it: see DeleteTreasure.
 	CloneAndDeleteExpiredTreasures(howMany int32) ([]treasure.Treasure, error)
 
 	// CloneAndDeleteMatchingTreasures is the parametric generalisation of
@@ -300,8 +302,8 @@ type Swamp interface {
 	// selection. capReached is true when the budget — rather than the
 	// requested howMany — limited the result.
 	//
-	// Returns the cloned, deleted treasures; the auto-destroy behaviour
-	// (empty swamp drops itself) matches CloneAndDeleteExpiredTreasures.
+	// Returns the cloned, deleted treasures. A swamp this call empties is not
+	// destroyed by it: see DeleteTreasure.
 	CloneAndDeleteMatchingTreasures(beaconType BeaconType, order BeaconOrder, howMany int32, predicate func(treasure.Treasure) bool, capPredicate func(treasure.Treasure) bool, capMax int32) (shifted []treasure.Treasure, capReached bool, err error)
 
 	// CountMatchingTreasures counts treasures whose predicate returns true.
@@ -373,6 +375,8 @@ type Swamp interface {
 	// 2. Shopping cart operations where items are retrieved and removed upon checkout.
 	// 3. Message queue processing where messages are read and acknowledged (deleted) atomically.
 	// 4. Cleanup operations where specific items need to be extracted and archived before deletion.
+	//
+	// A swamp this call empties is not destroyed by it: see DeleteTreasure.
 	CloneAndDeleteTreasuresByKeys(keys []string) ([]treasure.Treasure, error)
 
 	// DeleteTreasure deletes a single "Treasure" from a "Swamp" by its unique key.
@@ -404,6 +408,15 @@ type Swamp interface {
 	//
 	// Use-cases:
 	// 1. Securely deleting specific data entries, such as user accounts or records, from the Swamp.
+	//
+	// Emptied swamp: this call, like the CloneAndDelete* calls, never touches
+	// the caller's vigil and never destroys the swamp. Destroying waits for
+	// every vigil, so it cannot run while the caller holds its own; releasing
+	// the caller's vigil inside the swamp made the caller's own release a
+	// second one. To remove an emptied swamp, the caller releases its vigil
+	// and then calls DestroyIfEmpty when CountTreasures is 0. A caller that
+	// does not do it leaves no file behind either: the next close of an
+	// instance that a delete emptied destroys it (finishClose).
 	DeleteTreasure(key string, shadowDelete bool) error
 
 	// DeleteTreasureGuarded permanently deletes treasureObj from the Swamp while
@@ -650,6 +663,9 @@ type Swamp interface {
 	//   While the swamp's memory is released, it continues to exist in the filesystem, making it available for future use.
 	//   Exception: a swamp that a delete emptied in this instance is destroyed instead (after waiting for its vigils
 	//   and re-checking that it is still empty), so no empty swamp file stays on disk.
+	// - Every close (Close, the idle eviction, DestroyIfEmpty) waits for the active vigils before the flush, so a
+	//   writer that took its vigil before the closing flip saves into the flush instead of into a closed instance.
+	//   The wait has no limit; use CloseWithVigilDeadline where the close must stay bounded.
 	//
 	// Important Note:
 	// - Close is a critical function for optimizing memory usage in the system, allowing it to retain only the necessary data.
@@ -669,6 +685,15 @@ type Swamp interface {
 	// Notes:
 	// - Close is a critical function for optimizing memory usage in the system, allowing it to retain only the necessary data.
 	Close()
+
+	// CloseWithVigilDeadline is Close for hydra's GracefulStop: the wait for the
+	// active vigils ends at deadline. A vigil still held then is logged loudly
+	// with the swamp name, and the swamp is flushed anyway (an emptied swamp is
+	// flushed, not destroyed): everything saved so far is kept, and only a save
+	// the vigil holder makes after that flush is lost. The deadline also bounds
+	// a close of this swamp that is already running (an idle eviction or a
+	// DestroyIfEmpty waiting for vigils).
+	CloseWithVigilDeadline(deadline time.Time)
 
 	// ForceCompaction forces a full rewrite of the swamp's storage file,
 	// removing all dead (superseded) entries and reducing fragmentation to 0%.
@@ -1035,7 +1060,10 @@ type swamp struct {
 	// instance. A close that finds such a swamp empty removes its files
 	// instead of flushing them (see destroyIfEmptied).
 	emptiedByDelete int32
-	createMu        sync.Mutex // serializes CreateTreasure to prevent dual-creation races
+	// closeVigilDeadline (UnixNano, 0 = none) limits how long a close waits
+	// for the active vigils; set by CloseWithVigilDeadline (GracefulStop).
+	closeVigilDeadline int64
+	createMu           sync.Mutex // serializes CreateTreasure to prevent dual-creation races
 
 	// capMu serialises Cap-bearing state-mutating operations
 	// (ShiftMatching with Cap, PatchExpired with Cap) on this swamp.
@@ -2369,6 +2397,94 @@ func (s *swamp) Close() {
 	s.finishClose()
 }
 
+// CloseWithVigilDeadline is Close with a limit on the vigil wait; see the
+// interface doc. The deadline also reaches a close that already runs.
+func (s *swamp) CloseWithVigilDeadline(deadline time.Time) {
+	s.setCloseVigilDeadline(deadline)
+	s.Close()
+}
+
+// setCloseVigilDeadline stores deadline unless an earlier one is already set.
+func (s *swamp) setCloseVigilDeadline(deadline time.Time) {
+	if deadline.IsZero() {
+		return
+	}
+	next := deadline.UnixNano()
+	for {
+		current := atomic.LoadInt64(&s.closeVigilDeadline)
+		if current != 0 && current <= next {
+			return
+		}
+		if atomic.CompareAndSwapInt64(&s.closeVigilDeadline, current, next) {
+			return
+		}
+	}
+}
+
+// closeVigilWaitStep is how often the close's vigil wait re-reads the vigil
+// deadline, so a deadline set by GracefulStop reaches a close that is already
+// waiting (an idle eviction, a DestroyIfEmpty).
+const closeVigilWaitStep = 500 * time.Millisecond
+
+// closeVigilWarnAfter is how long a close waits for the active vigils before
+// it logs loudly that it is still waiting.
+const closeVigilWarnAfter = 10 * time.Second
+
+// drainVigilsForClose waits for the active vigils before the teardown and
+// reports whether they drained. closing is already set, so no new vigil
+// sticks and the count can only drain: write paths that took a vigil after
+// the flip see IsClosing and drop it, and a writer that took its vigil before
+// the flip finishes its save into this instance before the flush, instead of
+// saving into a closed instance (an acknowledged write lost).
+//
+// Without a vigil deadline the wait has no limit, like Destroy's. With one
+// (GracefulStop), it gives up at the deadline and reports false; the close
+// then flushes with the vigil still held, as every close did before.
+//
+// It runs before s.mu is taken (same lock-order reason as in Destroy) and
+// before any flush slot is taken, so a vigil holder waiting for a slot or for
+// s.mu cannot deadlock with it.
+func (s *swamp) drainVigilsForClose() bool {
+	start := time.Now()
+	warned := false
+	for {
+		step := closeVigilWaitStep
+		if deadlineNano := atomic.LoadInt64(&s.closeVigilDeadline); deadlineNano != 0 {
+			remaining := time.Until(time.Unix(0, deadlineNano))
+			if remaining <= 0 {
+				if !s.Vigil.HasActiveVigils() {
+					return true
+				}
+				slog.Error("shutdown: an operation still holds the swamp after the vigil deadline, "+
+					"closing it anyway; a write it saves after this flush is lost",
+					"swamp", s.name.Get(),
+					"activeVigils", s.Vigil.ActiveVigils(),
+					"waited", time.Since(start))
+				return false
+			}
+			if remaining < step {
+				step = remaining
+			}
+		}
+		if s.Vigil.WaitForActiveVigilsClosedWithin(step) {
+			if warned {
+				slog.Warn("close: the active vigils drained, closing the swamp",
+					"swamp", s.name.Get(),
+					"waited", time.Since(start))
+			}
+			return true
+		}
+		if !warned && time.Since(start) >= closeVigilWarnAfter {
+			warned = true
+			slog.Error("close is waiting for an operation that still holds the swamp; "+
+				"the flush waits for it, so its write is kept",
+				"swamp", s.name.Get(),
+				"activeVigils", s.Vigil.ActiveVigils(),
+				"waited", time.Since(start))
+		}
+	}
+}
+
 // markClosing flips the swamp into the closing state and reports whether THIS
 // caller won the transition. Only the winner may run finishClose().
 //
@@ -2400,11 +2516,16 @@ func (s *swamp) markClosingLocked() bool {
 // needless latency cliff. Holding the flag is enough — the swamp is already
 // unreachable for new callers at this point.
 //
+// Every close path first waits for the active vigils (drainVigilsForClose),
+// so a writer that took its vigil before the closing flip lands in the flush.
+//
 // A swamp that a delete emptied is destroyed instead of flushed, whichever
-// close path owns the teardown, so no empty swamp file stays on disk.
+// close path owns the teardown, so no empty swamp file stays on disk. When the
+// vigils did not drain (shutdown deadline), it is flushed instead: destroying
+// it under a live writer could delete that writer's value with the files.
 func (s *swamp) finishClose() {
 
-	if s.destroyIfEmptied() {
+	if s.drainVigilsForClose() && s.destroyIfEmptied() {
 		return
 	}
 
@@ -2454,25 +2575,20 @@ func (s *swamp) finishClose() {
 
 }
 
-// destroyIfEmptied is the first step of finishClose. When a delete emptied
-// this instance, it waits for the active vigils (a writer that took its
-// vigil before the closing flip may still save), then, under s.mu, destroys
-// the swamp if it is still empty and reports true. Otherwise it reports false
-// and the close flushes as usual.
+// destroyIfEmptied runs in finishClose after the vigils drained. When a
+// delete emptied this instance, it destroys the swamp under s.mu if it is
+// still empty and reports true. Otherwise it reports false and the close
+// flushes as usual.
 //
 // Only a swamp emptied by a delete in this instance qualifies. A count of 0
-// alone is not proof that the file is empty: Load leaves the swamp empty when
-// it cannot read the file, and that file must survive. Swamps that had no
-// delete keep the old close (no vigil wait).
+// alone is not proof that the file is empty (a swamp that was never written
+// has no file, and an older version may have left an empty one); swamps that
+// had no delete keep the plain close.
 func (s *swamp) destroyIfEmptied() bool {
 
 	if atomic.LoadInt32(&s.emptiedByDelete) == 0 {
 		return false
 	}
-
-	// Same lock-order reason as in Destroy: drain the vigils before s.mu.
-	// closing is set, so no new vigil sticks and this only drains.
-	s.Vigil.WaitForActiveVigilsClosed()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2599,26 +2715,17 @@ func (s *swamp) DestroyIfEmpty() {
 	// its BeginVigil), so the vigils can only drain.
 	if !s.markClosing() {
 		// Close, Destroy or another DestroyIfEmpty owns the teardown. Wait
-		// for it instead of returning at once: the auto-destroy callers drop
-		// their vigil before calling here and their handler releases it once
-		// more afterwards, and that extra release must not land while the
-		// owner is still waiting for the real vigils to drain. A close that
-		// owns it destroys the swamp if it is still empty (finishClose).
+		// for it instead of returning at once, so the caller (a handler that
+		// emptied the swamp) returns only once this instance is gone and a
+		// following call sees the outcome. A close that owns it destroys the
+		// swamp if it is still empty (finishClose).
 		<-s.goRoutineContext.Done()
 		return
 	}
 
-	// Drain the vigils here, whether or not a delete emptied this instance.
-	// A shift on a swamp that was already empty (no delete, so finishClose
-	// would not wait) ends here too, and a writer that took its vigil before
-	// the closing flip must finish its save before the flush, or the save
-	// lands in a closed instance and is lost. Same lock-order reason as in
-	// Destroy: before s.mu.
-	s.Vigil.WaitForActiveVigilsClosed()
-
-	// finishClose re-checks the count under s.mu and destroys the swamp if a
-	// delete emptied it and it is still empty; a write that landed meanwhile
-	// makes it flush instead.
+	// finishClose waits for the vigils, re-checks the count under s.mu and
+	// destroys the swamp if a delete emptied it and it is still empty; a
+	// write that landed meanwhile makes it flush instead.
 	s.finishClose()
 
 }
@@ -2839,13 +2946,9 @@ func (s *swamp) DeleteTreasure(key string, shadowDelete bool) error {
 	// delete the treasure from the swamp and from the chroniclerInterface too
 	s.deleteHandler(key, shadowDelete)
 
-	// destroy the swamp if there is no treasure in it
-	if s.beaconKey.Count() == 0 {
-		// feloldjuk a vigiliát, mert nincs több treasure a swampban és a Destroy megkövetelei a Vigil feloldását
-		s.CeaseVigil()
-		s.DestroyIfEmpty()
-		return nil
-	}
+	// An emptied swamp is not destroyed here: that has to wait for every
+	// vigil, and the caller still holds its own. The caller destroys it with
+	// DestroyIfEmpty after its release (see the interface doc).
 
 	return nil
 
@@ -2880,18 +2983,8 @@ func (s *swamp) CloneAndDeleteExpiredTreasures(howMany int32) ([]treasure.Treasu
 	// other index under the guards the shift selected them with
 	shiftedTreasures := s.deleteShiftedTreasures(s.expirationTimeBeaconASC.ShiftExpired(int(howMany)))
 
-	// destroy the swamp if there is no treasure in it
-	remainingCount := s.beaconKey.Count()
-	slog.Debug("CloneAndDeleteExpiredTreasures auto-destroy check",
-		"swamp", s.name.Get(),
-		"shifted", len(shiftedTreasures),
-		"remainingCount", remainingCount)
-	if remainingCount == 0 {
-		slog.Info("CloneAndDeleteExpiredTreasures: auto-destroying empty swamp",
-			"swamp", s.name.Get())
-		s.CeaseVigil()
-		s.DestroyIfEmpty()
-	}
+	// An emptied swamp is destroyed by the caller after its vigil release
+	// (DestroyIfEmpty), not here: see DeleteTreasure.
 
 	// return with the shifted treasures
 	return shiftedTreasures, nil
@@ -2917,21 +3010,13 @@ func (s *swamp) CloneAndDeleteMatchingTreasures(beaconType BeaconType, order Bea
 	// concurrent callers must still serialise to avoid double-counting
 	// budgets.
 	//
-	// capMu is released before the auto-destroy below, not deferred past it:
-	// DestroyIfEmpty waits for every vigil, and a concurrent Cap-bearing
-	// caller holds its vigil while it waits for capMu.
-	capLocked := false
+	// The caller destroys an emptied swamp only after this returned and
+	// capMu is free: DestroyIfEmpty waits for every vigil, and a concurrent
+	// Cap-bearing caller holds its vigil while it waits for capMu.
 	if capPredicate != nil {
 		s.capMu.Lock()
-		capLocked = true
+		defer s.capMu.Unlock()
 	}
-	unlockCap := func() {
-		if capLocked {
-			capLocked = false
-			s.capMu.Unlock()
-		}
-	}
-	defer unlockCap()
 
 	atomic.StoreInt64(&s.lastInteractionTime, time.Now().UnixNano())
 
@@ -2968,12 +3053,8 @@ func (s *swamp) CloneAndDeleteMatchingTreasures(beaconType BeaconType, order Bea
 	// CloneAndDeleteExpiredTreasures. Permanent delete (shadowDelete=false).
 	shiftedTreasures := s.deleteShiftedTreasures(held)
 
-	// Auto-destroy on empty, mirroring CloneAndDeleteExpiredTreasures.
-	if s.beaconKey.Count() == 0 {
-		unlockCap()
-		s.CeaseVigil()
-		s.DestroyIfEmpty()
-	}
+	// An emptied swamp is destroyed by the caller after its vigil release
+	// (DestroyIfEmpty), not here: see DeleteTreasure.
 
 	return shiftedTreasures, capReached, nil
 }
@@ -3032,11 +3113,8 @@ func (s *swamp) CloneAndDeleteTreasuresByKeys(keys []string) ([]treasure.Treasur
 		// Missing keys are silently ignored (as per specification)
 	}
 
-	// destroy the swamp if there is no treasure in it
-	if s.beaconKey.Count() == 0 {
-		s.CeaseVigil()
-		s.DestroyIfEmpty()
-	}
+	// An emptied swamp is destroyed by the caller after its vigil release
+	// (DestroyIfEmpty), not here: see DeleteTreasure.
 
 	return result, nil
 }

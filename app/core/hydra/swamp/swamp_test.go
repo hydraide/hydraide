@@ -4305,6 +4305,10 @@ func TestSwamp_AutoDestroy_DeleteTreasure(t *testing.T) {
 
 		// Delete last treasure — swamp should auto-destroy
 		_ = swampInterface.DeleteTreasure("t-2", false)
+		// the caller releases its vigil, then destroys the emptied swamp (the
+		// swamp never releases the caller's vigil; the gateway does the same)
+		swampInterface.CeaseVigil()
+		swampInterface.DestroyIfEmpty()
 		assert.True(t, swampInterface.IsClosing(), "swamp should auto-destroy when last treasure is deleted")
 
 		// Wait for close callback
@@ -4367,6 +4371,10 @@ func TestSwamp_AutoDestroy_CloneAndDeleteExpiredTreasures(t *testing.T) {
 		shifted, err := swampInterface.CloneAndDeleteExpiredTreasures(100)
 		assert.NoError(t, err)
 		assert.Equal(t, 3, len(shifted), "all 3 expired treasures should be shifted")
+		// the caller releases its vigil, then destroys the emptied swamp (the
+		// swamp never releases the caller's vigil; the gateway does the same)
+		swampInterface.CeaseVigil()
+		swampInterface.DestroyIfEmpty()
 
 		// Swamp should auto-destroy
 		assert.True(t, swampInterface.IsClosing(), "swamp should auto-destroy when all expired treasures are removed")
@@ -4488,6 +4496,11 @@ func TestSwamp_AutoDestroy_CloneAndDeleteTreasuresByKeys(t *testing.T) {
 		shifted, err := swampInterface.CloneAndDeleteTreasuresByKeys(keys)
 		assert.NoError(t, err)
 		assert.Equal(t, 4, len(shifted))
+
+		// the caller releases its vigil, then destroys the emptied swamp (the
+		// swamp never releases the caller's vigil; the gateway does the same)
+		swampInterface.CeaseVigil()
+		swampInterface.DestroyIfEmpty()
 
 		// Swamp should auto-destroy
 		assert.True(t, swampInterface.IsClosing(), "swamp should auto-destroy when all treasures are deleted by keys")

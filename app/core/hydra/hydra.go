@@ -792,6 +792,14 @@ const (
 	// pass over the swamps that are still open.
 	gracefulStopForceCloseAfter = 10 * time.Second
 
+	// gracefulStopVigilWait is how long, from the start of GracefulStop, a
+	// swamp close waits for the operations that still hold the swamp (active
+	// vigils) before it flushes anyway. server.Stop() has already drained the
+	// gRPC calls, so a vigil still held here belongs to a call that outlived
+	// that drain. 30 s leaves the flush (measured up to ~14 s for a 1M-treasure
+	// backlog, see swampGracefulCloseTimeout) inside gracefulStopBudget.
+	gracefulStopVigilWait = 30 * time.Second
+
 	// gracefulStopPollInterval is how often GracefulStop checks progress.
 	gracefulStopPollInterval = 1 * time.Second
 
@@ -816,11 +824,17 @@ const (
 // idempotent, so a swamp whose close is already running is not touched twice.
 // mutexes: clean
 func (h *hydra) GracefulStop() {
-	h.gracefulStopWithin(gracefulStopBudget, gracefulStopForceCloseAfter, gracefulStopPollInterval)
+	h.gracefulStopWithin(gracefulStopBudget, gracefulStopForceCloseAfter, gracefulStopPollInterval, gracefulStopVigilWait)
 }
 
 // gracefulStopWithin is GracefulStop with injectable timings for tests.
-func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval time.Duration) {
+//
+// Every swamp close waits for the swamp's active vigils before its flush, at
+// most until start+vigilWait. A vigil that is still held then is logged with
+// the swamp name and the swamp is flushed anyway: its data saved so far is
+// kept, only a save the holder makes after the flush is lost. The budget
+// logic below is unchanged.
+func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval, vigilWait time.Duration) {
 
 	slog.Info("Graceful stop of the hydra executed")
 
@@ -829,6 +843,7 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval time.Du
 	h.MarkShuttingDown()
 
 	start := time.Now()
+	vigilDeadline := start.Add(vigilWait)
 
 	// closersWG tracks every goroutine that closes or writes swamps, so we
 	// never return while one of them is still in the middle of a flush, even
@@ -837,7 +852,7 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval time.Du
 	closersWG.Add(1)
 	panichandler.SafeGo("swamp-closing", func() {
 		defer closersWG.Done()
-		h.tryToCloseAllSwamps()
+		h.tryToCloseAllSwamps(vigilDeadline)
 	})
 	closersDone := make(chan struct{})
 	panichandler.SafeGo("swamp-closing-wait", func() {
@@ -892,7 +907,7 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval time.Du
 			closersWG.Add(1)
 			panichandler.SafeGo("force-close-swamps", func() {
 				defer closersWG.Done()
-				h.forceCloseRemainingSwamps()
+				h.forceCloseRemainingSwamps(vigilDeadline)
 			})
 		}
 
@@ -911,18 +926,18 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval time.Du
 // writer after the close released it. A swamp whose close is in progress
 // returns from Close immediately; GracefulStop keeps waiting until it leaves
 // the swamps map.
-func (h *hydra) forceCloseRemainingSwamps() {
+func (h *hydra) forceCloseRemainingSwamps(vigilDeadline time.Time) {
 	h.closeSwampsInParallel(func(s swamp.Swamp) {
 		slog.Error("the swamp is still open, closing it again",
 			"swampName", s.GetName().Get(),
 			"swampIsClosing", s.IsClosing())
 		s.StopSendingInformation()
 		s.StopSendingEvents()
-		s.Close()
+		s.CloseWithVigilDeadline(vigilDeadline)
 	})
 }
 
-func (h *hydra) tryToCloseAllSwamps() {
+func (h *hydra) tryToCloseAllSwamps(vigilDeadline time.Time) {
 
 	slog.Info("try to closing all open swamps.....")
 
@@ -931,8 +946,9 @@ func (h *hydra) tryToCloseAllSwamps() {
 		// This is important in case there are still active subscribers.
 		s.StopSendingInformation()
 		s.StopSendingEvents()
-		// close the swamp
-		s.Close()
+		// close the swamp; the vigil wait before its flush ends at the
+		// shutdown's vigil deadline
+		s.CloseWithVigilDeadline(vigilDeadline)
 	})
 
 }
