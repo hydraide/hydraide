@@ -7,7 +7,6 @@ import (
 	"cmp"
 	"errors"
 	"maps"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -587,7 +586,8 @@ type Beacon interface {
 	// SortBy... Common Functionality:
 	// 1. Each sorting function first locks the beacon instance using the internal mutex `mu` to ensure thread safety during the sorting operation.
 	// 2. It then checks if the beacon is ordered (`isOrdered`). If it's not ordered, an error will be returned.
-	// 3. Finally, the function uses Go's built-in `sort.Slice()` method to sort the `treasures` slice based on the given attribute.
+	// 3. Finally, the function sorts the `treasures` slice by the given attribute on a snapshot of it (SnapshotSort /
+	//    SnapshotSortValue: each attribute read once, stable), never with a comparator that reads the live treasures.
 	//
 	// Use Cases:
 	// - Dynamic Search Parameters: Allow users to sort results based on their preferred attributes.
@@ -1296,13 +1296,13 @@ func (b *beacon) ReindexExpiration(treasures []treasure.Treasure) {
 		}
 		b.treasuresByOrder = append(b.treasuresByOrder, t)
 	}
-	// Mirror SortByExpirationTimeAsc's comparator. We always sort
+	// Mirror SortByExpirationTimeAsc's order. We always sort
 	// ascending here because callers of SelectExpiredForPatch use the
 	// ASC beacon (oldest expired first); the matching DESC beacon does
-	// not feed expired-shift / expired-patch flows.
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetExpirationTime() < b.treasuresByOrder[l].GetExpirationTime()
-	})
+	// not feed expired-shift / expired-patch flows. On a snapshot of the
+	// times (see sortBySnapshot), not with a comparator reading the live
+	// treasures.
+	SnapshotSort(treasure.Treasure.GetExpirationTime, false)(b.treasuresByOrder)
 	b.sortOrder = SortByExpirationTimeAsc
 }
 
@@ -1651,118 +1651,61 @@ func (b *beacon) FilterOrderedTreasures(filterFunc func(treasureObj treasure.Tre
 	return filteredTreasures, nil
 }
 
-// SortByCreationTimeAsc sorts the orderedTreasures by the creation time ascending
-func (b *beacon) SortByCreationTimeAsc() error {
-
+// sortBySnapshot sorts the ordered slice by the key get returns, on a
+// snapshot of the keys (SnapshotSort: each key read once, stable). It used to
+// be sort.Slice with a comparator reading the live treasures, two treasure
+// locks per comparison: a writer may change a time in place under only its
+// treasure guard while the sort runs, and a key that changes between
+// comparisons can make the sort misplace entries that did not change.
+// order is recorded for the time readers (getTimestampFromTreasure,
+// findTimeRangeBounds); 0 leaves the recorded order as it is (key sorts).
+func sortBySnapshot[T cmp.Ordered](b *beacon, get func(treasure.Treasure) T, desc bool, order SortOrder) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
+	if order != 0 {
+		b.sortOrder = order
+	}
 	if !b.isOrdered {
 		return errors.New("the beacon is not ordered")
 	}
-
-	b.sortOrder = SortByCreatedAtAsc
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetCreatedAt() < b.treasuresByOrder[l].GetCreatedAt()
-	})
-
+	SnapshotSort(get, desc)(b.treasuresByOrder)
 	return nil
+}
 
+// SortByCreationTimeAsc sorts the orderedTreasures by the creation time ascending
+func (b *beacon) SortByCreationTimeAsc() error {
+	return sortBySnapshot(b, treasure.Treasure.GetCreatedAt, false, SortByCreatedAtAsc)
 }
 
 // SortByCreationTimeDesc sorts the orderedTreasures by the creation time descending
 func (b *beacon) SortByCreationTimeDesc() error {
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.sortOrder = SortByCreatedAtDesc
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetCreatedAt() > b.treasuresByOrder[l].GetCreatedAt()
-	})
-	return nil
+	return sortBySnapshot(b, treasure.Treasure.GetCreatedAt, true, SortByCreatedAtDesc)
 }
 
 // SortByKeyAsc sorts the orderedTreasures by the key ascending
 func (b *beacon) SortByKeyAsc() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetKey() < b.treasuresByOrder[l].GetKey()
-	})
-	return nil
+	return sortBySnapshot(b, treasure.Treasure.GetKey, false, 0)
 }
 
 // SortByKeyDesc sorts the orderedTreasures by the key descending
 func (b *beacon) SortByKeyDesc() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetKey() > b.treasuresByOrder[l].GetKey()
-	})
-	return nil
+	return sortBySnapshot(b, treasure.Treasure.GetKey, true, 0)
 }
 
 func (b *beacon) SortByExpirationTimeAsc() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-
-	b.sortOrder = SortByExpirationTimeAsc
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetExpirationTime() < b.treasuresByOrder[l].GetExpirationTime()
-	})
-	return nil
+	return sortBySnapshot(b, treasure.Treasure.GetExpirationTime, false, SortByExpirationTimeAsc)
 }
 
 func (b *beacon) SortByExpirationTimeDesc() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	b.sortOrder = SortByExpirationTimeDesc
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetExpirationTime() > b.treasuresByOrder[l].GetExpirationTime()
-	})
-	return nil
+	return sortBySnapshot(b, treasure.Treasure.GetExpirationTime, true, SortByExpirationTimeDesc)
 }
+
 func (b *beacon) SortByUpdateTimeAsc() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	b.sortOrder = SortByModifiedAtAsc
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetModifiedAt() < b.treasuresByOrder[l].GetModifiedAt()
-	})
-	return nil
+	return sortBySnapshot(b, treasure.Treasure.GetModifiedAt, false, SortByModifiedAtAsc)
 }
+
 func (b *beacon) SortByUpdateTimeDesc() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.isOrdered {
-		return errors.New("the beacon is not ordered")
-	}
-	b.sortOrder = SortByModifiedAtDesc
-	sort.Slice(b.treasuresByOrder, func(k, l int) bool {
-		return b.treasuresByOrder[k].GetModifiedAt() > b.treasuresByOrder[l].GetModifiedAt()
-	})
-	return nil
+	return sortBySnapshot(b, treasure.Treasure.GetModifiedAt, true, SortByModifiedAtDesc)
 }
 
 // sortByValue sorts the ordered slice by the content value get returns, the

@@ -525,3 +525,101 @@ func TestIndexRefile_ContentTypeChangeRefilesOnce(t *testing.T) {
 	assertOrder(t, "asc", asc, append([]string{"k04"}, expectedOrder(values, IndexOrderAsc)...))
 	assertOrder(t, "desc", desc, append(expectedOrder(values, IndexOrderDesc), "k04"))
 }
+
+// countingKeyTreasure counts the reads of its key and times.
+type countingKeyTreasure struct {
+	treasure.Treasure
+	reads *atomic.Int64
+}
+
+func (c countingKeyTreasure) GetKey() string {
+	c.reads.Add(1)
+	return c.Treasure.GetKey()
+}
+
+func (c countingKeyTreasure) GetCreatedAt() int64 {
+	c.reads.Add(1)
+	return c.Treasure.GetCreatedAt()
+}
+
+func (c countingKeyTreasure) GetModifiedAt() int64 {
+	c.reads.Add(1)
+	return c.Treasure.GetModifiedAt()
+}
+
+func (c countingKeyTreasure) GetExpirationTime() int64 {
+	c.reads.Add(1)
+	return c.Treasure.GetExpirationTime()
+}
+
+// TestBuildBeacon_ReadsEachSortKeyOnce (6.33): the build of a key or time
+// index (buildBeacon -> sortBeaconBy -> SortByKey*/CreationTime*/UpdateTime*/
+// ExpirationTime*) sorted with sort.Slice and a comparator that read the live
+// treasures, two reads (two treasure locks) per comparison, on keys a writer
+// changes in place under only its treasure guard (6.29 fixed the same in
+// AddAndSort). The build now sorts a snapshot: one read per entry.
+func TestBuildBeacon_ReadsEachSortKeyOnce(t *testing.T) {
+	const n = 200
+	base := time.Now().Add(-time.Hour)
+	types := []struct {
+		bc  BeaconType
+		get func(treasure.Treasure) int64
+	}{
+		{BeaconTypeKey, nil},
+		{BeaconTypeCreationTime, treasure.Treasure.GetCreatedAt},
+		{BeaconTypeUpdateTime, treasure.Treasure.GetModifiedAt},
+		{BeaconTypeExpirationTime, treasure.Treasure.GetExpirationTime},
+	}
+	for _, tc := range types {
+		for _, order := range []BeaconOrder{IndexOrderAsc, IndexOrderDesc} {
+			var reads atomic.Int64
+			entries := map[string]treasure.Treasure{}
+			for i := 0; i < n; i++ {
+				tr := treasure.New(nil)
+				g := tr.StartTreasureGuard(true, guard.BodyAuthID)
+				tr.BodySetKey(g, fmt.Sprintf("k%03d", (i*37)%n))
+				at := base.Add(time.Duration((i*53)%n) * time.Second)
+				tr.SetCreatedAt(g, at)
+				tr.SetModifiedAt(g, at)
+				tr.SetExpirationTime(g, at)
+				tr.ReleaseTreasureGuard(g)
+				entries[tr.GetKey()] = countingKeyTreasure{Treasure: tr, reads: &reads}
+			}
+			b := beacon.New()
+			b.SetIsOrdered(true)
+			b.PushManyFromMap(entries)
+
+			reads.Store(0)
+			require.NoError(t, sortBeaconBy(b, tc.bc, order))
+			if got := reads.Load(); got != n {
+				t.Fatalf("type %v %s: the build read the sort keys %d times, want %d (each entry once)", tc.bc, orderName(order), got, n)
+			}
+
+			var keys []string
+			var times []int64
+			b.Iterate(func(tr treasure.Treasure) bool {
+				keys = append(keys, tr.GetKey())
+				if tc.get != nil {
+					times = append(times, tc.get(tr))
+				}
+				return true
+			}, beacon.IterationTypeOrdered)
+			require.Len(t, keys, n)
+			check := func(less func(i int) bool) {
+				for i := 1; i < n; i++ {
+					require.True(t, less(i), "type %v %s: out of order at %d", tc.bc, orderName(order), i)
+				}
+			}
+			switch {
+			case tc.get == nil && order == IndexOrderAsc:
+				check(func(i int) bool { return keys[i-1] < keys[i] })
+			case tc.get == nil:
+				check(func(i int) bool { return keys[i-1] > keys[i] })
+			case order == IndexOrderAsc:
+				check(func(i int) bool { return times[i-1] <= times[i] })
+			default:
+				check(func(i int) bool { return times[i-1] >= times[i] })
+			}
+		}
+	}
+}

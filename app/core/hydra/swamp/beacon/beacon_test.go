@@ -1526,3 +1526,89 @@ func TestReindexExpiration_EmptyInput(t *testing.T) {
 	b.ReindexExpiration(nil)
 	assert.Equal(t, 5, b.Count())
 }
+
+// expirationReadCounter counts the reads of its expiration time.
+type expirationReadCounter struct {
+	treasure.Treasure
+	reads *int
+}
+
+func (c expirationReadCounter) GetExpirationTime() int64 {
+	*c.reads++
+	return c.Treasure.GetExpirationTime()
+}
+
+// TestReindexExpiration_ReadsEachTimeOnce (6.33): ReindexExpiration re-sorted
+// the whole slice with sort.Slice and a comparator reading the live
+// treasures, two reads (two treasure locks) per comparison, while a writer
+// may change an expiration time in place under only its treasure guard. It
+// now sorts a snapshot of the times: one read per entry (plus the zero check
+// of each reindexed treasure), and the time readers still see the ascending
+// expiration order.
+func TestReindexExpiration_ReadsEachTimeOnce(t *testing.T) {
+	const n, k = 200, 20
+	reads := 0
+	b := New()
+	b.SetInitialized(true)
+	b.SetIsOrdered(true)
+	now := time.Now().UTC()
+	all := make([]treasure.Treasure, 0, n)
+	for i := 0; i < n; i++ {
+		tr := treasure.New(MySaveFunction)
+		gID := tr.StartTreasureGuard(true, guard.BodyAuthID)
+		tr.BodySetKey(gID, fmt.Sprintf("key-%05d", i))
+		tr.SetExpirationTime(gID, now.Add(time.Duration((i*37)%n)*time.Second))
+		tr.ReleaseTreasureGuard(gID)
+		c := expirationReadCounter{Treasure: tr, reads: &reads}
+		all = append(all, c)
+		b.Add(c)
+	}
+	require.NoError(t, b.SortByExpirationTimeAsc())
+
+	// move k of them to new times, then reindex them
+	moved := all[:k]
+	for i, tr := range moved {
+		gID := tr.StartTreasureGuard(true)
+		tr.SetExpirationTime(gID, now.Add(time.Duration(n+k-i)*time.Second))
+		tr.ReleaseTreasureGuard(gID)
+	}
+	reads = 0
+	b.ReindexExpiration(moved)
+	if want := n + k; reads != want {
+		t.Fatalf("ReindexExpiration read the expiration times %d times, want %d (each entry once, plus the zero check of each reindexed one)", reads, want)
+	}
+
+	var prev int64
+	count := 0
+	b.Iterate(func(tr treasure.Treasure) bool {
+		exp := tr.GetExpirationTime()
+		require.GreaterOrEqual(t, exp, prev, "order broken at %s", tr.GetKey())
+		prev = exp
+		count++
+		return true
+	}, IterationTypeOrdered)
+	require.Equal(t, n, count)
+	require.Equal(t, SortByExpirationTimeAsc, b.(*beacon).sortOrder)
+}
+
+// TestTimeSorts_RecordTheirOrder (6.33): the time sorts moved to a snapshot
+// sort and still record the order the time-range readers
+// (getTimestampFromTreasure, findTimeRangeBounds) depend on.
+func TestTimeSorts_RecordTheirOrder(t *testing.T) {
+	b := New()
+	b.SetIsOrdered(true)
+	for _, tc := range []struct {
+		sort func() error
+		want SortOrder
+	}{
+		{b.SortByCreationTimeAsc, SortByCreatedAtAsc},
+		{b.SortByCreationTimeDesc, SortByCreatedAtDesc},
+		{b.SortByUpdateTimeAsc, SortByModifiedAtAsc},
+		{b.SortByUpdateTimeDesc, SortByModifiedAtDesc},
+		{b.SortByExpirationTimeAsc, SortByExpirationTimeAsc},
+		{b.SortByExpirationTimeDesc, SortByExpirationTimeDesc},
+	} {
+		require.NoError(t, tc.sort())
+		require.Equal(t, tc.want, b.(*beacon).sortOrder)
+	}
+}
