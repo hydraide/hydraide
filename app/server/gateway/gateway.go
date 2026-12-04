@@ -308,9 +308,10 @@ func (g Gateway) Set(ctx context.Context, in *hydrapb.SetRequest) (*hydrapb.SetR
 					// get or create the live treasure and start its guard;
 					// writing into an object that a racing delete detached
 					// while this call waited would lose the value
-					treasureInterface, guardID, err := swamp.GuardLiveTreasure(swampInterface, item.Key)
+					treasureInterface, guardID, err := guardLiveTreasure(swampInterface, item.Key)
 					if err != nil {
-						internalError = status.Error(codes.Aborted, err.Error())
+						internalError = liveTreasureKeepsChangingStatus(item.Key, err,
+							"the keys and swamps before it in this request were saved, this key and the ones after it were not")
 						return
 					}
 					defer treasureInterface.ReleaseTreasureGuard(guardID)
@@ -1925,9 +1926,12 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 			// Uint32SliceDelete detached while this call waited; another
 			// push then re-creates the key with a new object, and the values
 			// pushed into the detached one are lost.
-			treasureObj, guardID, err := swamp.GuardLiveTreasure(swampObj, pair.GetKey())
+			treasureObj, guardID, err := guardLiveTreasure(swampObj, pair.GetKey())
 			if err != nil {
-				abortedPush = err
+				if abortedPush == nil {
+					abortedPush = liveTreasureKeepsChangingStatus(pair.GetKey(), err,
+						"the other keys of this request were pushed")
+				}
 				return
 			}
 			defer treasureObj.ReleaseTreasureGuard(guardID)
@@ -1943,7 +1947,7 @@ func (g Gateway) Uint32SlicePush(ctx context.Context, in *hydrapb.AddToUint32Sli
 	}
 
 	if abortedPush != nil {
-		return nil, status.Error(codes.Aborted, abortedPush.Error())
+		return nil, abortedPush
 	}
 
 	if len(errorsWhilePush) > 0 {
@@ -3057,6 +3061,24 @@ func hydraErrorStatus(err error) error {
 		return status.Error(codes.Unavailable, "server is shutting down")
 	}
 	return status.Error(codes.Internal, fmt.Sprintf("internal server error in hydra: %s", err.Error()))
+}
+
+// guardLiveTreasure is swamp.GuardLiveTreasure; a test replaces it to make it fail.
+var guardLiveTreasure = swamp.GuardLiveTreasure
+
+// liveTreasureKeepsChangingStatus answers a write whose key's treasure was
+// replaced on every guard attempt (swamp.ErrLiveTreasureKeepsChanging), a
+// transient conflict on a hot key. done says what the request wrote before
+// it gave up.
+//
+// The code is codes.ResourceExhausted, not codes.Aborted: the Go SDK reads
+// Aborted as "the server is shutting down" (statusToError: ErrorShuttingDown).
+// ResourceExhausted is in the SDK client's retry policy, so the stock client
+// retries the call with backoff; the request is safe to repeat (a Set writes
+// the same values again, a push skips values already in the slice). If every
+// retry fails, the SDK reports ErrCodeUnknown with this message.
+func liveTreasureKeepsChangingStatus(key string, err error, done string) error {
+	return status.Error(codes.ResourceExhausted, fmt.Sprintf("key %q: %v; %s; the request can be repeated", key, err, done))
 }
 
 // convertTreasureStatusToPbStatus converts the treasure status from the hydra to the protobuf status

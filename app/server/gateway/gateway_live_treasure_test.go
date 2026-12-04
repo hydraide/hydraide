@@ -6,10 +6,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hydraide/hydraide/app/core/hydra/swamp"
+	"github.com/hydraide/hydraide/app/core/hydra/swamp/treasure"
+	"github.com/hydraide/hydraide/app/core/hydra/swamp/treasure/guard"
 	"github.com/hydraide/hydraide/app/name"
 	hydrapb "github.com/hydraide/hydraide/sdk/go/hydraidego/v3/hydraidepbgo"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // raceDetachedTreasure makes a write wait for the guard of key's treasure
@@ -199,4 +204,45 @@ func TestGateway_PatchTreasures_DetachedTreasureIsPatched(t *testing.T) {
 			}
 		})
 	}
+}
+
+// failGuardFor makes guardLiveTreasure fail for key, as it does when the
+// key's treasure is replaced on every attempt.
+func failGuardFor(t *testing.T, key string) {
+	t.Helper()
+	orig := guardLiveTreasure
+	guardLiveTreasure = func(s swamp.TreasureCreator, k string) (treasure.Treasure, guard.ID, error) {
+		if k == key {
+			return nil, 0, swamp.ErrLiveTreasureKeepsChanging
+		}
+		return orig(s, k)
+	}
+	t.Cleanup(func() { guardLiveTreasure = orig })
+}
+
+// TestGateway_LiveTreasureKeepsChanging_IsNotAShutdown (6.26): Set and
+// Uint32SlicePush answered a key whose treasure kept being replaced with
+// codes.Aborted, which the Go SDK reports as ErrorShuttingDown. The answer is
+// codes.ResourceExhausted, which the SDK client's retry policy retries, and
+// the message says what the request already wrote.
+func TestGateway_LiveTreasureKeepsChanging_IsNotAShutdown(t *testing.T) {
+	rig := newUint32DeleteRig(t, "live-keeps-changing", 0)
+	ctx := context.Background()
+	keepSwampAlive(t, rig)
+	failGuardFor(t, "b")
+
+	va, vb := "va", "vb"
+	_, err := rig.gw.Set(ctx, &hydrapb.SetRequest{Swamps: []*hydrapb.SwampRequest{{
+		IslandID: rig.islandID, SwampName: rig.swampName, CreateIfNotExist: true, Overwrite: true,
+		KeyValues: []*hydrapb.KeyValuePair{{Key: "a", StringVal: &va}, {Key: "b", StringVal: &vb}},
+	}}})
+	require.Error(t, err)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Set: %v", err)
+	require.Contains(t, status.Convert(err).Message(), "before it in this request were saved")
+	require.Equal(t, "va", getUint32Treasure(t, rig, "a").GetStringVal(), "the key before the failing one is saved")
+
+	_, err = rig.gw.Uint32SlicePush(ctx, &hydrapb.AddToUint32SlicePushRequest{IslandID: rig.islandID, SwampName: rig.swampName,
+		KeySlicePairs: []*hydrapb.KeySlicePair{{Key: "b", Values: []uint32{1}}}})
+	require.Error(t, err)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "Uint32SlicePush: %v", err)
 }
