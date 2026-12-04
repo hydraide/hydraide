@@ -314,7 +314,7 @@ func translatePatchGRPCError(err error) error {
 		case codes.InvalidArgument:
 			return NewError(ErrCodeInvalidArgument, s.Message())
 		default:
-			return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+			return statusToError(err)
 		}
 	}
 	return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))

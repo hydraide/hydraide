@@ -1216,7 +1216,7 @@ func (h *hydraidego) RegisterSwamp(ctx context.Context, request *RegisterSwampRe
 				case codes.NotFound:
 					allErrors = append(allErrors, NewError(ErrCodeNotFound, fmt.Sprintf("%s: %v", errorMessageNotFound, s.Message())))
 				default:
-					allErrors = append(allErrors, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err)))
+					allErrors = append(allErrors, statusToError(err))
 				}
 			} else {
 				allErrors = append(allErrors, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err)))
@@ -1316,7 +1316,7 @@ func (h *hydraidego) DeRegisterSwamp(ctx context.Context, swampName name.Name) [
 				case codes.NotFound:
 					allErrors = append(allErrors, NewError(ErrCodeNotFound, fmt.Sprintf("%s: %v", errorMessageNotFound, s.Message())))
 				default:
-					allErrors = append(allErrors, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err)))
+					allErrors = append(allErrors, statusToError(err))
 				}
 			} else {
 				allErrors = append(allErrors, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err)))
@@ -1401,7 +1401,7 @@ func (h *hydraidego) Lock(ctx context.Context, key string, ttl time.Duration) (l
 			case codes.Canceled:
 				return "", NewError(ErrCodeCtxClosedByClient, errorMessageCtxClosedByClient)
 			default:
-				return "", NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return "", statusToError(err)
 			}
 		} else {
 			return "", NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -1461,7 +1461,7 @@ func (h *hydraidego) Unlock(ctx context.Context, key string, lockID string) erro
 			case codes.NotFound:
 				return NewError(ErrCodeNotFound, "key, or lock ID not found")
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		} else {
 			return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -1532,7 +1532,7 @@ func (h *hydraidego) IsSwampExist(ctx context.Context, swampName name.Name) (boo
 				// this is not an error, just means swamp does not exist
 				return false, nil
 			default:
-				return false, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return false, statusToError(err)
 			}
 		} else {
 			return false, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -1601,7 +1601,7 @@ func (h *hydraidego) IsKeyExists(ctx context.Context, swampName name.Name, key s
 			case codes.FailedPrecondition:
 				return false, NewError(ErrCodeSwampNotFound, fmt.Sprintf("%s: %v", errorMessageNotFound, s.Message()))
 			default:
-				return false, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return false, statusToError(err)
 			}
 		} else {
 			return false, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -1755,7 +1755,7 @@ func (h *hydraidego) CatalogCreate(ctx context.Context, swampName name.Name, mod
 			case codes.Internal:
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		} else {
 			return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -1872,7 +1872,7 @@ func (h *hydraidego) CatalogCreateMany(ctx context.Context, swampName name.Name,
 			case codes.Internal:
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		} else {
 			return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -2031,7 +2031,7 @@ func (h *hydraidego) CatalogCreateManyToMany(ctx context.Context, request []*Cat
 				case codes.Internal:
 					return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 				default:
-					return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+					return statusToError(err)
 				}
 			} else {
 				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -2419,7 +2419,7 @@ func (h *hydraidego) CatalogUpdate(ctx context.Context, swampName name.Name, mod
 			case codes.Internal:
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		}
 		// Non-gRPC error
@@ -2520,7 +2520,7 @@ func (h *hydraidego) CatalogUpdateMany(ctx context.Context, swampName name.Name,
 			case codes.Internal:
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		}
 		return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -2858,7 +2858,7 @@ func (h *hydraidego) CatalogSave(ctx context.Context, swampName name.Name, model
 			case codes.Internal:
 				return StatusUnknown, NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return StatusUnknown, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return StatusUnknown, statusToError(err)
 			}
 		}
 		// Non-gRPC error
@@ -2953,7 +2953,7 @@ func (h *hydraidego) CatalogSaveMany(ctx context.Context, swampName name.Name, m
 			case codes.Internal:
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		}
 		// Non-gRPC error
@@ -3095,7 +3095,7 @@ func (h *hydraidego) CatalogSaveManyToMany(ctx context.Context, request []*Catal
 				case codes.Internal:
 					return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 				default:
-					return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+					return statusToError(err)
 				}
 			}
 			// Non-gRPC error
@@ -3434,11 +3434,17 @@ func (h *hydraidego) ProfileSave(ctx context.Context, swampName name.Name, model
 					return NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
 				case codes.Canceled:
 					return NewError(ErrCodeCtxClosedByClient, errorMessageCtxClosedByClient)
+				case codes.FailedPrecondition:
+					// the swamp does not exist yet: there is no stale key to
+					// delete, go on with the save
 				default:
-					return nil
+					// any other failure (e.g. Internal) is an error: returning
+					// nil here used to skip the Set below and report a save
+					// that never happened as a success
+					return statusToError(err)
 				}
 			} else {
-				return nil
+				return statusToError(err)
 			}
 		}
 	}
@@ -3470,7 +3476,7 @@ func (h *hydraidego) ProfileSave(ctx context.Context, swampName name.Name, model
 			case codes.Internal:
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		} else {
 			return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -3652,11 +3658,16 @@ func (h *hydraidego) ProfileSaveBatch(ctx context.Context, swampNames []name.Nam
 						return NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
 					case codes.Canceled:
 						return NewError(ErrCodeCtxClosedByClient, errorMessageCtxClosedByClient)
-					default:
-						// Silently continue on delete errors (non-critical)
+					case codes.FailedPrecondition:
+						// a swamp that does not exist yet has no stale key to delete
 						continue
+					default:
+						// any other failure (e.g. Internal) left stale fields in
+						// place: report it instead of saving as if it worked
+						return statusToError(err)
 					}
 				}
+				return statusToError(err)
 			}
 		}
 	}
@@ -3714,7 +3725,7 @@ func (h *hydraidego) ProfileSaveBatch(ctx context.Context, swampNames []name.Nam
 				case codes.Internal:
 					returnErr = NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 				default:
-					returnErr = NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+					returnErr = statusToError(err)
 				}
 
 				// Call iterator with error for all swamps in this group
@@ -4194,7 +4205,7 @@ func (h *hydraidego) Count(ctx context.Context, swampName name.Name) (int32, err
 			case codes.InvalidArgument:
 				return 0, NewError(ErrCodeInvalidArgument, fmt.Sprintf("%s: %v", errorMessageInvalidArgument, s.Message()))
 			default:
-				return 0, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return 0, statusToError(err)
 			}
 		}
 		return 0, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -4242,7 +4253,7 @@ func (h *hydraidego) Destroy(ctx context.Context, swampName name.Name) error {
 
 	if err != nil {
 		// Return internal error with context
-		return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+		return lifecycleStatusError(err, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
 	}
 
 	// Swamp successfully removed
@@ -4294,7 +4305,7 @@ func (h *hydraidego) DestroyBulk(ctx context.Context, swampNames []name.Name, pr
 	for client, targets := range groups {
 		stream, err := client.DestroyBulk(ctx)
 		if err != nil {
-			return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("failed to open DestroyBulk stream: %v", err))
+			return lifecycleStatusError(err, fmt.Sprintf("failed to open DestroyBulk stream: %v", err))
 		}
 
 		// Send in batches of 500
@@ -4314,6 +4325,12 @@ func (h *hydraidego) DestroyBulk(ctx context.Context, swampNames []name.Name, pr
 			}
 
 			if err := stream.Send(req); err != nil {
+				// io.EOF means the server ended the stream; its status comes from Recv
+				if err == io.EOF {
+					if _, recvErr := stream.Recv(); recvErr != nil && recvErr != io.EOF {
+						return lifecycleStatusError(recvErr, fmt.Sprintf("failed to send DestroyBulk batch: %v", recvErr))
+					}
+				}
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("failed to send DestroyBulk batch: %v", err))
 			}
 		}
@@ -4323,10 +4340,18 @@ func (h *hydraidego) DestroyBulk(ctx context.Context, swampNames []name.Name, pr
 		}
 
 		// Read responses until done
+		// The server ends a successful run with a Done report. Any other end of
+		// the stream (a shutdown refusal, an Internal error, a stream closed
+		// without the report) is a failure: breaking out silently used to
+		// report a bulk destroy that never ran as a success.
+		gotDone := false
 		for {
 			resp, err := stream.Recv()
-			if err != nil {
+			if err == io.EOF {
 				break
+			}
+			if err != nil {
+				return lifecycleStatusError(err, fmt.Sprintf("DestroyBulk stream failed: %v", err))
 			}
 			totalDestroyed = totalDestroyed - totalDestroyed + resp.Destroyed // per-server counts reset
 			totalFailed = totalFailed - totalFailed + resp.Failed
@@ -4335,8 +4360,12 @@ func (h *hydraidego) DestroyBulk(ctx context.Context, swampNames []name.Name, pr
 				progressFn(resp.Destroyed, resp.Failed, resp.TotalReceived)
 			}
 			if resp.Done {
+				gotDone = true
 				break
 			}
+		}
+		if !gotDone {
+			return NewError(ErrCodeInternalDatabaseError, "DestroyBulk stream ended without a final report")
 		}
 	}
 
@@ -4359,7 +4388,7 @@ func (h *hydraidego) CompactSwamp(ctx context.Context, swampName name.Name) erro
 	})
 
 	if err != nil {
-		return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+		return lifecycleStatusError(err, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
 	}
 
 	return nil
@@ -4776,7 +4805,6 @@ func (h *hydraidego) Subscribe(ctx context.Context, swampName name.Name, getExis
 		})
 
 		if err != nil {
-			// only server-side errors are handled here
 			if s, ok := status.FromError(err); ok {
 				switch s.Code() {
 				case codes.Unavailable:
@@ -4785,7 +4813,14 @@ func (h *hydraidego) Subscribe(ctx context.Context, swampName name.Name, getExis
 					return NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
 				case codes.Internal:
 					return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
+				case codes.FailedPrecondition:
+					// the swamp does not exist yet: no existing data, subscribe anyway
+				default:
+					// any other failure must not look like "no existing data"
+					return statusToError(err)
 				}
+			} else {
+				return statusToError(err)
 			}
 		}
 
@@ -4835,7 +4870,7 @@ func (h *hydraidego) Subscribe(ctx context.Context, swampName name.Name, getExis
 			case codes.Internal:
 				return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return statusToError(err)
 			}
 		} else {
 			return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -4859,8 +4894,13 @@ func (h *hydraidego) Subscribe(ctx context.Context, swampName name.Name, getExis
 						// connection gracefully closed by the server
 						return
 					}
-					// call iterator function with error
-					if iErr := iterator(nil, StatusUnknown, NewError(ErrCodeUnknown, receiveErr.Error())); iErr != nil {
+					// call iterator function with error; a gRPC status keeps its
+					// SDK code (e.g. a shutdown is ErrCodeConnectionError)
+					streamErr := NewError(ErrCodeUnknown, receiveErr.Error())
+					if st, ok := status.FromError(receiveErr); ok && st.Code() != codes.Unknown {
+						streamErr = statusToError(receiveErr)
+					}
+					if iErr := iterator(nil, StatusUnknown, streamErr); iErr != nil {
 						return
 					}
 					// unexpected error while receiving the event
@@ -6756,7 +6796,7 @@ func (h *hydraidego) Uint32SliceSize(ctx context.Context, swampName name.Name, k
 			case codes.Internal:
 				return 0, NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return 0, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return 0, statusToError(err)
 			}
 		} else {
 			return 0, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -6786,7 +6826,8 @@ func (h *hydraidego) Uint32SliceSize(ctx context.Context, swampName name.Name, k
 // Behavior:
 //   - If the key exists and the value is present, returns `true`
 //   - If the key exists but the value is not in the slice, returns `false`
-//   - If the key does not exist or type is invalid, returns an error
+//   - If the key does not exist, returns an `ErrCodeInvalidArgument` error (like `Uint32SliceSize`)
+//   - If the key holds something other than a uint32 slice, returns an `ErrCodeFailedPrecondition` error
 //
 // Returns:
 //   - `true` if the value is found in the slice
@@ -6822,10 +6863,14 @@ func (h *hydraidego) Uint32SliceIsValueExist(ctx context.Context, swampName name
 				return false, NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
 			case codes.FailedPrecondition:
 				return false, NewError(ErrCodeFailedPrecondition, fmt.Sprintf("%v", s.Message()))
+			case codes.InvalidArgument:
+				// the server answers a missing key with InvalidArgument, the same
+				// as for Uint32SliceSize
+				return false, NewError(ErrCodeInvalidArgument, "the key does not exist")
 			case codes.Internal:
 				return false, NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
 			default:
-				return false, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+				return false, statusToError(err)
 			}
 		} else {
 			return false, NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
@@ -7521,30 +7566,76 @@ func convertProtoStatusToStatus(status hydraidepbgo.Status_Code) EventStatus {
 
 }
 
+// errorHandler maps a gRPC error for the calls whose server side answers a
+// missing swamp with codes.FailedPrecondition (every RPC that checks the swamp's
+// existence first). Every other code goes through statusToError.
 func errorHandler(err error) error {
 
-	if s, ok := status.FromError(err); ok {
-		switch s.Code() {
-		case codes.Aborted:
-			// HydrAIDE server is shutting down
-			return NewError(ErrorShuttingDown, errorMessageShuttingDown)
-		case codes.Unavailable:
-			return NewError(ErrCodeConnectionError, errorMessageConnectionError)
-		case codes.DeadlineExceeded:
-			return NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
-		case codes.Canceled:
-			return NewError(ErrCodeCtxClosedByClient, errorMessageCtxClosedByClient)
-		case codes.FailedPrecondition:
-			return NewError(ErrCodeSwampNotFound, fmt.Sprintf("%s: %v", errorMessageSwampNotFound, s.Message()))
-		case codes.Internal:
-			return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
-		default:
-			return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
-		}
-	} else {
+	if s, ok := status.FromError(err); ok && s.Code() == codes.FailedPrecondition {
+		return NewError(ErrCodeSwampNotFound, fmt.Sprintf("%s: %v", errorMessageSwampNotFound, s.Message()))
+	}
+	return statusToError(err)
+
+}
+
+// statusToError is the shared gRPC status to SDK error mapping. The per-call
+// switches handle the codes that mean something specific for that call (a
+// missing swamp, a missing key) and fall back to this for every other code,
+// so a server error never reaches the caller as ErrCodeUnknown when the SDK
+// has a code for it, and never as an empty result.
+//
+// codes.Unavailable is what the server answers while it shuts down (and what
+// the client's retry policy retries), so it maps to ErrCodeConnectionError.
+// codes.FailedPrecondition maps to ErrCodeFailedPrecondition here: only the
+// calls where the server means "swamp does not exist" turn it into
+// ErrCodeSwampNotFound (see errorHandler).
+func statusToError(err error) error {
+
+	s, ok := status.FromError(err)
+	if !ok {
 		return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
 	}
 
+	switch s.Code() {
+	case codes.Aborted:
+		// HydrAIDE server is shutting down
+		return NewError(ErrorShuttingDown, errorMessageShuttingDown)
+	case codes.Unavailable:
+		return NewError(ErrCodeConnectionError, errorMessageConnectionError)
+	case codes.DeadlineExceeded:
+		return NewError(ErrCodeCtxTimeout, errorMessageCtxTimeout)
+	case codes.Canceled:
+		return NewError(ErrCodeCtxClosedByClient, errorMessageCtxClosedByClient)
+	case codes.Internal:
+		return NewError(ErrCodeInternalDatabaseError, fmt.Sprintf("%s: %v", errorMessageInternalError, s.Message()))
+	case codes.InvalidArgument:
+		return NewError(ErrCodeInvalidArgument, fmt.Sprintf("%s: %v", errorMessageInvalidArgument, s.Message()))
+	case codes.NotFound:
+		return NewError(ErrCodeNotFound, fmt.Sprintf("not found: %v", s.Message()))
+	case codes.FailedPrecondition:
+		return NewError(ErrCodeFailedPrecondition, s.Message())
+	default:
+		return NewError(ErrCodeUnknown, fmt.Sprintf("%s: %v", errorMessageUnknown, err))
+	}
+
+}
+
+// lifecycleStatusError maps a Destroy, DestroyBulk or CompactSwamp error.
+// These calls always reported a failure as ErrCodeInternalDatabaseError; the
+// codes with a specific SDK meaning (shutdown, timeout, cancel, bad input, and
+// a missing swamp for CompactSwamp) now map like everywhere else, so a shutdown
+// refusal reads as a retryable ErrCodeConnectionError. Any other failure keeps
+// ErrCodeInternalDatabaseError with the given message.
+func lifecycleStatusError(err error, message string) error {
+	if s, ok := status.FromError(err); ok {
+		switch s.Code() {
+		case codes.Aborted, codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.InvalidArgument:
+			return statusToError(err)
+		case codes.FailedPrecondition:
+			return NewError(ErrCodeSwampNotFound, fmt.Sprintf("%s: %v", errorMessageSwampNotFound, s.Message()))
+		}
+	}
+	return NewError(ErrCodeInternalDatabaseError, message)
 }
 
 // ConvertRelationalOperatorToProtoOperator connvert the relational operator to proto operator
