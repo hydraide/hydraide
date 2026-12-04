@@ -1628,6 +1628,38 @@ func (t *treasure) BodySetKey(guardID guard.ID, key string) {
 	t.treasure.Key = key
 }
 
+// wireModel is the on-disk (gob) form of a treasure: every Model field under
+// the same name and type, plus ContentType.
+//
+// gob leaves a field out of the record when its value is the zero value of
+// its type, and for a pointer field it looks at the value pointed to. So a
+// counter at 0, a false bool, an empty string, an empty byte slice or an
+// empty uint32 slice lost its value pointer on the way to disk, and the
+// treasure loaded back as void (no content type): the type was gone, reads
+// returned no value and value filters stopped matching. ContentType records
+// the type, and LoadFromByte puts the zero value back when the record lacks
+// it.
+//
+// Compatibility: gob matches fields by name. A record written by an older
+// server (a plain Model) decodes into wireModel with ContentType 0, which is
+// ContentTypeVoid, and then nothing is restored: it loads exactly as before.
+// An older server reading a new record skips the unknown ContentType field.
+// Void content is written with ContentType 0, so gob leaves it out too.
+type wireModel struct {
+	Key              string
+	Content          *Content
+	CreatedAt        int64
+	CreatedBy        string
+	CreatedByChanged bool
+	DeletedAt        int64
+	DeletedBy        string
+	ModifiedAt       int64
+	ModifiedBy       string
+	ExpirationTime   int64
+	FileName         *string
+	ContentType      ContentType
+}
+
 func (t *treasure) ConvertToByte(guardID guard.ID) ([]byte, error) {
 
 	if canExecuteErr := t.Guard.CanExecute(guardID); canExecuteErr != nil {
@@ -1636,31 +1668,27 @@ func (t *treasure) ConvertToByte(guardID guard.ID) ([]byte, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	// copy the treasure to a new variable
-	// and set the filePointer to empty one, because we don't want to save the filePointer to the Chronicler
-	newObj := &treasure{
-		treasure: Model{
-			Key:            t.treasure.Key,
-			ExpirationTime: t.treasure.ExpirationTime,
-			CreatedAt:      t.treasure.CreatedAt,
-			CreatedBy:      t.treasure.CreatedBy,
-			DeletedAt:      t.treasure.DeletedAt,
-			DeletedBy:      t.treasure.DeletedBy,
-			ModifiedAt:     t.treasure.ModifiedAt,
-			ModifiedBy:     t.treasure.ModifiedBy,
-			Content:        t.treasure.Content,
-			FileName:       nil,
-		},
-	}
-
-	// if the treasure content is not VOID
-	if newObj.treasure.Content != nil && !newObj.treasure.Content.Void {
-		newObj.treasure.Content = t.treasure.Content
+	// FileName is written as it always was (the earlier copy meant to clear it
+	// was never the one encoded); LoadFromByte replaces it on load.
+	m := t.treasure
+	record := wireModel{
+		Key:              m.Key,
+		Content:          m.Content,
+		CreatedAt:        m.CreatedAt,
+		CreatedBy:        m.CreatedBy,
+		CreatedByChanged: m.CreatedByChanged,
+		DeletedAt:        m.DeletedAt,
+		DeletedBy:        m.DeletedBy,
+		ModifiedAt:       m.ModifiedAt,
+		ModifiedBy:       m.ModifiedBy,
+		ExpirationTime:   m.ExpirationTime,
+		FileName:         m.FileName,
+		ContentType:      t.getContentTypeLocked(),
 	}
 
 	var buf bytes.Buffer
 	encoder := gob.NewEncoder(&buf)
-	err := encoder.Encode(t.treasure)
+	err := encoder.Encode(record)
 	if err != nil {
 		return nil, err
 	}
@@ -1679,15 +1707,117 @@ func (t *treasure) LoadFromByte(guardID guard.ID, b []byte, fileName string) err
 	// bináris adat betöltése
 	buf := bytes.NewReader(b)
 
-	// Dekódolás gob formátumból
+	// Decode into a record seeded with the current model: gob only sets the
+	// fields the record carries, exactly as decoding into the Model did.
+	m := t.treasure
+	record := wireModel{
+		Key:              m.Key,
+		Content:          m.Content,
+		CreatedAt:        m.CreatedAt,
+		CreatedBy:        m.CreatedBy,
+		CreatedByChanged: m.CreatedByChanged,
+		DeletedAt:        m.DeletedAt,
+		DeletedBy:        m.DeletedBy,
+		ModifiedAt:       m.ModifiedAt,
+		ModifiedBy:       m.ModifiedBy,
+		ExpirationTime:   m.ExpirationTime,
+		FileName:         m.FileName,
+	}
 	decoder := gob.NewDecoder(buf)
-	err := decoder.Decode(&t.treasure)
+	err := decoder.Decode(&record)
 	if err != nil {
 		return err
+	}
+	t.treasure = Model{
+		Key:              record.Key,
+		Content:          restoreDroppedZero(record.Content, record.ContentType),
+		CreatedAt:        record.CreatedAt,
+		CreatedBy:        record.CreatedBy,
+		CreatedByChanged: record.CreatedByChanged,
+		DeletedAt:        record.DeletedAt,
+		DeletedBy:        record.DeletedBy,
+		ModifiedAt:       record.ModifiedAt,
+		ModifiedBy:       record.ModifiedBy,
+		ExpirationTime:   record.ExpirationTime,
 	}
 	// filenév beállítása
 	t.treasure.FileName = &fileName
 	return nil
+}
+
+// restoreDroppedZero puts back the zero value gob left out of a record (see
+// wireModel). It only fills the value pointer of the recorded type when the
+// record lacks it; a record without a type (written before the fix, or void)
+// is returned unchanged.
+func restoreDroppedZero(c *Content, ct ContentType) *Content {
+	if ct == ContentTypeVoid {
+		return c
+	}
+	if c == nil {
+		c = &Content{}
+	}
+	if c.Void {
+		return c
+	}
+	switch ct {
+	case ContentTypeUint8:
+		if c.Uint8 == nil {
+			c.Uint8 = new(uint8)
+		}
+	case ContentTypeUint16:
+		if c.Uint16 == nil {
+			c.Uint16 = new(uint16)
+		}
+	case ContentTypeUint32:
+		if c.Uint32 == nil {
+			c.Uint32 = new(uint32)
+		}
+	case ContentTypeUint64:
+		if c.Uint64 == nil {
+			c.Uint64 = new(uint64)
+		}
+	case ContentTypeInt8:
+		if c.Int8 == nil {
+			c.Int8 = new(int8)
+		}
+	case ContentTypeInt16:
+		if c.Int16 == nil {
+			c.Int16 = new(int16)
+		}
+	case ContentTypeInt32:
+		if c.Int32 == nil {
+			c.Int32 = new(int32)
+		}
+	case ContentTypeInt64:
+		if c.Int64 == nil {
+			c.Int64 = new(int64)
+		}
+	case ContentTypeFloat32:
+		if c.Float32 == nil {
+			c.Float32 = new(float32)
+		}
+	case ContentTypeFloat64:
+		if c.Float64 == nil {
+			c.Float64 = new(float64)
+		}
+	case ContentTypeString:
+		if c.String == nil {
+			c.String = new(string)
+		}
+	case ContentTypeBoolean:
+		if c.Boolean == nil {
+			c.Boolean = new(bool)
+		}
+	case ContentTypeByteArray:
+		if c.ByteArray == nil {
+			c.ByteArray = []byte{}
+		}
+	case ContentTypeUint32Slice:
+		if c.Uint32Slice == nil {
+			c.Uint32Slice = new(Uint32Slice)
+		}
+	}
+	return c
 }
 
 func (t *treasure) SetContentVoid(guardID guard.ID) {

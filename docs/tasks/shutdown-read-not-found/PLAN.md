@@ -214,6 +214,13 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       -race; soak with in-memory swamps and concurrent uint32 ops (5 min, seed 101) clean; seed 202 with -race: no
       model violation, the only race report is the pre-existing `MarkShuttingDown` reassigning `eventSubscribers` /
       `infoSubscribers` (`sync.Map{}`) while a summon reads them (hydra.go, not touched here; open).
+- [x] 6.16 (F3, found by the 6.5 soak, pre-existing) A treasure whose value is the zero value of its type (counter
+      at 0, `false`, `""`, empty bytes, empty uint32 slice) loads back as void after a reload: gob leaves zero values
+      out of the record. The record now carries the content type (`wireModel.ContentType`) and the load puts the
+      zero back; old records load exactly as before, older servers skip the new field. Tests
+      `treasure.TestTreasure_ZeroValueKeepsItsTypeOnRoundTrip` (+ legacy/golden/downgrade/wire-parity tests),
+      `gateway.TestGateway_ZeroValueKeepsItsTypeAfterReload` (every type, both write intervals, EQUAL-to-zero filter),
+      repro `TestGateway_Stress_ZeroCounterKeepsItsTypeAfterReload` no longer skipped.
 
 ## Deviations
 
@@ -239,3 +246,4 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.13: Range+Delete or an atomic pointer | `sync.Map.Clear` (Go 1.23+) | Same effect as the reset, concurrency-safe, no type change for the readers. |
 | 2026-12-04 | 6.14: fix the stale-object pattern the same way as `Uint32SliceDelete` | One helper, `swamp.GuardLiveTreasure`, checks with `CreateTreasure` instead of `GetTreasure` | The write paths get-or-create: the live object may be the in-flight one from `CreateTreasure`, which `GetTreasure` does not see. A detached object never passes the check, so `SaveFunction`'s re-add path for detached objects is no longer reached from these paths. |
 | 2026-12-04 | 6.15: abort the teardown of an in-memory swamp a racing write filled again | Abort only for in-memory swamps in `DestroyIfEmpty`; persisted swamps keep the close with a flush. `WaitForGracefulClose` returns nil (not an error) when the swamp is not closing, so a summoner woken by an abort looks the swamp up again and gets the live instance. `Destroy` re-sets `closing` under `closeMutex`, because an abort can reset its lock-free store | The persisted close is correct (the write is flushed and reloaded) and covered by the 1b tests; an abort there would only save a reload and add the new state to the shutdown path. No abort when a `Close` asked for the teardown meanwhile: GracefulStop's `Close` returns at once when another path owns the teardown and relies on it to close the swamp. Idle eviction and `Close` of an in-memory swamp still drop its content, by design. |
+| 2026-12-04 | 6.16: fix the zero value lost on reload | A `ContentType` field in a gob wire struct that mirrors `Model` (no format marker byte, no migration); records written before the fix that lost their zero stay void | gob matches fields by name, so old records decode unchanged (type 0 = void, nothing restored) and older servers ignore the new field. The lost type cannot be recovered from an old record (the bytes of an int64 0, `""` and `false` are identical), so those keys stay void until the next write. `-0.0` still loads as `+0.0` (gob compares floats with `== 0`). The soak harness keeps its void-counter tolerance (`HYDRAIDE_STRESS_STRICT_ZERO`) because swamps written before the fix can still hold such keys; strict mode is expected to pass on new data. |

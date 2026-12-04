@@ -2078,11 +2078,11 @@ func TestGateway_Stress_WriteRacingGracefulStopIsPersisted(t *testing.T) {
 // found by the soak (seeds 11, 12, 13): an int64 counter whose value is 0
 // is read back with no value after its swamp was closed and loaded again.
 // Treasures are gob-encoded, and gob omits a pointer field whose value is
-// zero, so Content.Int64 decodes as nil and the treasure loads as void.
+// zero, so Content.Int64 decoded as nil and the treasure loaded as void.
+// Fixed in v3.19.12: the record carries the content type and the load puts
+// the zero back (see TestGateway_ZeroValueKeepsItsTypeAfterReload for every
+// type).
 func TestGateway_Stress_ZeroCounterKeepsItsTypeAfterReload(t *testing.T) {
-	if os.Getenv("HYDRAIDE_STRESS_REPRO") != "1" {
-		t.Skip("repro: an int64 counter at 0 loads back as a void treasure (gob drops the zero value)")
-	}
 	rig := newUint32DeleteRig(t, "zero-counter", 1)
 	ctx := context.Background()
 	for _, by := range []int64{3, -3} {
