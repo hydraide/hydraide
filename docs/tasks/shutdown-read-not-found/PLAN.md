@@ -145,6 +145,27 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; P�
 - [ ] 5.3 Update the Trendizz ops skill's version note and the memory entry
       `~/.claude/projects/-home-bearbite-development-trendizz-monorepo/memory/project_hydraide_shutdown_read_bug.md`.
 
+## Phase 6: follow-up hardening (Péter, 2026-12-04: fix the follow-ups except old empty files, test to exhaustion)
+
+Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release, each on Péter's yes.
+
+- [ ] 6.1 `Load` failure must never look like an empty swamp: a `.hyd` that cannot be read (open error, corrupt
+      index, partial load) makes the summon fail with an error (gateway `Internal`), the file stays untouched,
+      and no close/destroy path can delete it. Tests: unreadable file, corrupt file, truncated file.
+- [ ] 6.2 Every close path (`Close`, idle eviction, hydra GracefulStop) waits for active vigils before the flush,
+      not only for emptied swamps, without a new deadlock or an unbounded shutdown. Test: a write holding a vigil
+      across a close is not lost.
+- [ ] 6.3 Vigil accounting: no double `CeaseVigil` (auto-destroy paths release inside the swamp and again in the
+      handler), count can never go negative; a negative count could hide a live writer from a destroy. Test.
+- [ ] 6.4 Go SDK: `Uint32SliceIsValueExist` maps `InvalidArgument` (missing key) like `Uint32SliceSize` does;
+      audit every SDK call's status-code switch for the same gaps (Unavailable/Internal/FailedPrecondition/
+      InvalidArgument) and fix them. Tests.
+- [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
+      cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
+      in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
+      no hang, no empty swamp file left after an emptying delete.
+- [ ] 6.6 Independent review of the phase 6 diff; full test round; bug doc + release note.
+
 ## Deviations
 
 | Date | Planned | Done | Why |
