@@ -904,17 +904,15 @@ func (h *stressHarness) runPhase(seed int64, d time.Duration, racing bool) {
 		h.track("racing GracefulStop", hy.GracefulStop)
 		stop.Store(true)
 		h.track("waiting for workers after racing stop", wg.Wait)
-		// Known open bug (TestGateway_Stress_WriteRacingGracefulStopIsPersisted):
-		// a summon that passed the shutdown check before GracefulStop started
-		// can register its swamp after the close pass, so GracefulStop returns
-		// with it open and its buffered changes unflushed. Count it and close
-		// the leftovers, so the model stays usable for everything else;
-		// HYDRAIDE_STRESS_STRICT_STOP=1 makes it a violation.
+		// A summon that passed the shutdown check before GracefulStop started
+		// used to register its swamp after the close pass, so GracefulStop
+		// returned with it open and its buffered changes unflushed
+		// (TestGateway_Stress_WriteRacingGracefulStopIsPersisted, PLAN 6.12).
+		// Every swamp must be closed now; count and report a leftover, then
+		// close it so the model stays usable for everything else.
 		if n := hy.CountActiveSwamps(); n > 0 {
 			h.stopLeftOpen.Add(1)
-			if os.Getenv("HYDRAIDE_STRESS_STRICT_STOP") == "1" {
-				h.violation("racing GracefulStop returned with %d swamp(s) still open: %v", n, hy.ListActiveSwamps())
-			}
+			h.violation("racing GracefulStop returned with %d swamp(s) still open: %v", n, hy.ListActiveSwamps())
 			h.track("second GracefulStop for swamps left open", hy.GracefulStop)
 		}
 	} else {
@@ -2009,11 +2007,12 @@ func TestGateway_Stress_WriteRacingEmptyingDelete(t *testing.T) {
 // TestGateway_Stress_WriteRacingGracefulStopIsPersisted is a minimized repro
 // found by the soak (seed 1, smoke): a Set acknowledged while hydra
 // GracefulStop runs must be on disk once GracefulStop returns, and the
-// stopped hydra must have no swamp left open.
+// stopped hydra must have no swamp left open. Before PLAN 6.12 a summon that
+// passed the shutdown check created its swamp after the stop's close pass
+// (about 9 of 200 stops left a swamp open, 13 acknowledged writes lost). The
+// deterministic version of the race is in the hydra package
+// (TestSummonRacingGracefulStop_*); this one checks it end to end.
 func TestGateway_Stress_WriteRacingGracefulStopIsPersisted(t *testing.T) {
-	if os.Getenv("HYDRAIDE_STRESS_REPRO") != "1" {
-		t.Skip("repro: a swamp summoned while GracefulStop starts stays open after it returns, its acknowledged buffered write never reaches disk")
-	}
 	t.Setenv("HYDRAIDE_ROOT_PATH", t.TempDir())
 	st := settings.New(3, 2000)
 	if err := st.SetEngine(settings.EngineV2); err != nil {

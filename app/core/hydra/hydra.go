@@ -339,6 +339,22 @@ type hydra struct {
 	// akkor meg kell várja a másik, hogy az első visszakapja azt.
 	summoningSwamps sync.Map
 
+	// creationMu orders the shutdown check of a swamp creation against
+	// GracefulStop: a creation registers in creations only while holding it
+	// and only when shuttingDown is not set yet. GracefulStop sets the flag,
+	// takes and releases creationMu once, and from then on no creation can
+	// start, so creations.Wait returns once every creation that passed the
+	// check has stored its swamp in the map, where the close pass finds it.
+	creationMu        sync.Mutex
+	creations         sync.WaitGroup
+	creationsInFlight int32 // same count as creations, readable
+
+	// test hooks, nil in production: afterShutdownCheck runs in SummonSwamp
+	// right after its first shutdown check, duringSwampCreation runs after a
+	// creation registered and before the swamp is built.
+	afterShutdownCheck  func()
+	duringSwampCreation func()
+
 	// interfaces
 	elysiumInterface  safeops.Safeops
 	settingsInterface settings.Settings
@@ -399,6 +415,9 @@ func (h *hydra) SummonSwamp(ctx context.Context, islandID uint64, swampName name
 
 	if atomic.LoadInt32(&h.shuttingDown) == 1 {
 		return nil, errors.New(ErrorHydraIsShuttingDown)
+	}
+	if h.afterShutdownCheck != nil {
+		h.afterShutdownCheck()
 	}
 
 	// the swamp is actually summoning, so we need to wait for the other process to finish the summoning process
@@ -540,13 +559,31 @@ func (h *hydra) SummonSwamp(ctx context.Context, islandID uint64, swampName name
 			// A swamp whose files exist but cannot be loaded is refused: it is not
 			// stored in the map (it would look empty to reads, and a write plus a
 			// delete would remove its file), and every summon tries the load again.
+			//
+			// The shutdown check at the top is not enough here: a summon that
+			// passed it can reach this point after GracefulStop took its
+			// snapshot of the open swamps, and a swamp stored after that is
+			// never closed, so its buffered writes and deletes are never
+			// flushed. beginSwampCreation refuses the creation once the hydra
+			// is shutting down, and GracefulStop waits for every creation that
+			// it let through, then closes those swamps too.
+			if !h.beginSwampCreation() {
+				return nil, errors.New(ErrorHydraIsShuttingDown)
+			}
+			if h.duringSwampCreation != nil {
+				h.duringSwampCreation()
+			}
 			swampObject, err = h.createNewSwamp(islandID, swampName)
 			if err != nil {
+				h.endSwampCreation()
 				return nil, err
 			}
 
-			// Store the swamp in the hydra map, which is a sync.Map.
+			// Store the swamp in the hydra map, which is a sync.Map. The
+			// creation ends only after the store, so GracefulStop's close
+			// pass after creations.Wait sees this swamp.
 			h.swamps.Store(swampName.Get(), swampObject)
+			h.endSwampCreation()
 
 			// start sending events to the subscribers if there are any clients subscribed to the events
 			if h.hasEventSubscriber(swampName) {
@@ -774,8 +811,48 @@ func (h *hydra) MarkShuttingDown() {
 	}
 	slog.Info("Hydra marked as shutting down — new writes will be rejected")
 	// Drop subscribers so subscribe loops watching IsShuttingDown can exit promptly.
-	h.eventSubscribers = sync.Map{}
-	h.infoSubscribers = sync.Map{}
+	// Clear, not an assignment of a new sync.Map: summons, callbacks and
+	// subscribe calls that are still running read these maps concurrently.
+	h.eventSubscribers.Clear()
+	h.infoSubscribers.Clear()
+}
+
+// beginSwampCreation registers a swamp creation and reports whether it may
+// go on. It refuses once the hydra is shutting down. A true result must be
+// paired with exactly one endSwampCreation, after the swamp is in the map or
+// after the creation failed.
+func (h *hydra) beginSwampCreation() bool {
+	h.creationMu.Lock()
+	defer h.creationMu.Unlock()
+	if atomic.LoadInt32(&h.shuttingDown) == 1 {
+		return false
+	}
+	h.creations.Add(1)
+	atomic.AddInt32(&h.creationsInFlight, 1)
+	return true
+}
+
+// endSwampCreation ends a creation that beginSwampCreation let through.
+func (h *hydra) endSwampCreation() {
+	atomic.AddInt32(&h.creationsInFlight, -1)
+	h.creations.Done()
+}
+
+// waitForSwampCreations returns when every swamp creation that passed
+// beginSwampCreation has finished, and reports whether any was still running
+// when it was called. Call it only after shuttingDown is set: reading the
+// count under creationMu orders this call after every beginSwampCreation that
+// registered and before every later one, which sees the flag and refuses. So
+// no Add can follow and the WaitGroup is never reused across a Wait.
+func (h *hydra) waitForSwampCreations() bool {
+	h.creationMu.Lock()
+	inFlight := atomic.LoadInt32(&h.creationsInFlight)
+	h.creationMu.Unlock()
+	if inFlight == 0 {
+		return false
+	}
+	h.creations.Wait()
+	return true
 }
 
 const (
@@ -849,10 +926,25 @@ func (h *hydra) gracefulStopWithin(budget, forceCloseAfter, pollInterval, vigilW
 	// never return while one of them is still in the middle of a flush, even
 	// if its swamp has already left the swamps map.
 	var closersWG sync.WaitGroup
-	closersWG.Add(1)
+	closersWG.Add(2)
 	panichandler.SafeGo("swamp-closing", func() {
 		defer closersWG.Done()
 		h.tryToCloseAllSwamps(vigilDeadline)
+	})
+	// A summon that passed the shutdown check before the flag flipped may
+	// still be building its swamp, which the pass above does not see. Wait
+	// for those creations (bounded by the budget loop below like every
+	// closer) and close what they stored. A swamp the first pass is already
+	// closing returns from Close at once (Close is idempotent). With no
+	// creation in flight this pass does nothing. Without it, GracefulStop
+	// returned with such a swamp open and its acknowledged buffered writes
+	// and deletes were never flushed.
+	panichandler.SafeGo("swamp-closing-after-creations", func() {
+		defer closersWG.Done()
+		if h.waitForSwampCreations() {
+			slog.Info("swamp creations that raced the shutdown finished, closing their swamps")
+			h.tryToCloseAllSwamps(vigilDeadline)
+		}
 	})
 	closersDone := make(chan struct{})
 	panichandler.SafeGo("swamp-closing-wait", func() {
