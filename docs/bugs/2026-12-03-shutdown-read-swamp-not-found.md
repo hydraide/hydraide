@@ -133,7 +133,8 @@ data as empty while the server was stopping.
   write interval, and keys removed from it by `ShiftByKeys`, were never flushed: after the restart
   the writes were missing and the removed keys were back. Opening a swamp is now refused once the
   stop has begun (`codes.Unavailable`, the SDK retries), and the stop waits for every swamp that
-  was already being opened and closes it with a flush, inside the same shutdown budget.
+  was already being opened and closes it with a flush, inside the same shutdown budget. An opening
+  that fails (also with a panic) ends its wait at once, so it never holds the stop up.
 - **Data race when the server stop began (pre-existing, at least since `v2.1.1` in the swamp
   shutdown, since `v3.12.0` at the start of the server stop, to `v3.19.11`):** dropping the event
   and info subscribers replaced the subscriber maps while running calls read them. The maps are
@@ -147,7 +148,9 @@ data as empty while the server was stopping.
   and a `PatchTreasures` without create answered `KEY_NOT_FOUND` for an existing key. Affected:
   `Set`, `Uint32SlicePush`, every `Increment*`, `PatchTreasures`. The write now checks, once it
   holds the lock, that the treasure is still the stored one, and otherwise starts over with the
-  stored one.
+  stored one. If the key is replaced again on every one of 1000 attempts, `Set` and
+  `Uint32SlicePush` fail with `codes.ResourceExhausted`, which the Go SDK client retries; the
+  message names the key, and a `Set` keeps the keys it wrote before that key.
 - **An in-memory swamp could lose a write that raced a delete of its last key (pre-existing, at
   least since `v2.1.1` to `v3.19.11`):** the delete removes the emptied swamp. A write that started
   just before could land while it waited for the running calls; until `v3.19.10` the swamp was
@@ -225,8 +228,9 @@ data as empty while the server was stopping.
   order). A read with a second value type on the same swamp got the first type's order. In
   addition, from `v3.17.0` the matching shift by a uint8, uint16, uint32, uint64, int8, int16,
   int32 or float32 value index failed with "beacon not available". Stored data was never affected;
-  only the order (and, for the shift, which keys it took) was wrong. The upkeep now sorts with the
-  index's own type, re-sorts changed keys, and the shift works with every value type.
+  only the order (and, for the shift, which keys it took) was wrong. Each value type now has its own
+  index, sorted with its own type; a new or changed key is filed in order (a write that keeps the
+  key's value or time leaves the index alone), and the shift works with every value type.
 - **A value index over keys without a value of its type had no order, and the int64 index grew on
   every read (pre-existing, since `2.0.7` to `v3.19.11`):** a key whose value is empty (void: for
   example a zero that an older server lost, see the zero-value fix above, or a write with an empty

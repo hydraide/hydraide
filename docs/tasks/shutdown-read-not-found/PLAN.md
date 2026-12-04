@@ -330,6 +330,59 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       after the other). Deterministic tests `TestExpirationBeacon_RefileWaitsForABuild` and
       `TestBeacons_DeleteWaitsForABuild` (the test replays the build under the lock and runs the write between
       the halves); old code: `desc: got [b], want [b d c a]` and `desc: got [a d b c], want [a d b]`.
+- [x] 6.23 (review of 6.19) Every save of a once-changed treasure re-sorted the built indexes whole. A treasure's
+      change flags (`contentChanged`, `modifiedAtChanged`, `createdAtChanged`) are never reset, so
+      `refileChangedSortKeys` ran on every later save of it, also one that kept the sort key (e.g. only
+      `ModifiedAt` or the expiration moved), and did delete + add + a full `sortByValue` (n items, `SliceStable`)
+      under `beaconBuildMu`; on `main` such a save paid no sort. Fix: `beacon.InOrder` finds the entry (binary
+      search for its tie range, pointer match) and checks it against its two neighbours with the index's
+      comparator (`beacon.Compare*`, `indexCompares`, the `sortByValue` rules: non-matching smallest,
+      `cmp.Compare`): still in order, nothing happens (O(log n) comparisons, no allocation, no lock beyond the
+      beacon read lock); out of order, missing or held as another object, that half is sorted whole as before.
+      Inserts keep a full sort, as on `main`, but append and sort now run as one locked step
+      (`beacon.AddAndSort`): before, a concurrent reader could get the new entry appended at the end, out of order
+      (pre-existing, found by the 6.27 reader test). A cheap remove + binary-searched insert was built first and
+      dropped: callers change the live object the index holds before `Save`, so another writer's entry can hold
+      a new, not yet re-filed key while a re-file or insert runs; a binary search over such a slice can put an
+      entry in the wrong place for good (e.g. `[1, 2, U, 4]` with U changed from 3 to 0: inserting 1.5 probes U,
+      goes right and files `[1, 2, U, 1.5, 4]`), while a full sort orders every entry by its current key and
+      repairs such leftovers. Tests
+      `TestIndexRefile_UnchangedSortKeySaveDoesNotReorder` (test hook `indexReorderTestHook` counts full sorts),
+      `TestIndexes_RandomWritesMatchASort` (random inserts, value/time changes with many ties and deletes against
+      the value, creation- and update-time indexes, compared by sort key),
+      `TestValueIndexes_ConcurrentUpdatesLeaveIndexesSorted` (concurrent in-place updates, then every index in
+      order), `BenchmarkSaveUnchangedSortKey` (50k entries: 35.6 ms/op old, 3.3 µs/op new). The first and the
+      6.27 tests fail on the old code; the random and concurrent-update tests are guards (they pass on it).
+- [x] 6.24 (review of 6.12) A panic in a swamp creation (recovered by the gateway's `handlePanic`) skipped
+      `endSwampCreation`, so `creations` stayed at +1 and every later GracefulStop waited for it until the 100 s
+      budget. Fix: the creation and the `Store` run in a closure that defers `endSwampCreation` (it still runs
+      after the `Store`). Test `hydra.TestSummonRacingGracefulStop_PanickingCreationEnds` (panicking
+      `duringSwampCreation` hook).
+- [x] 6.25 (review of 6.12) GracefulStop's second closer read the in-flight creation count only when it ran: a
+      creation that stored its swamp after the first pass's snapshot and ended before that read was missed by
+      both passes and left to the 10 s force pass (with its Error log). Fix: the count is taken synchronously
+      after the flag is set and before the first pass starts; a counted creation is closed by the pass after
+      `creations.Wait`, an uncounted one had stored its swamp before the first pass. Also the force pass no longer
+      does `closersWG.Add(1)` (it could follow the count reaching zero: a WaitGroup reused while its Wait may not
+      have returned, and `closersDone`, already closed, let GracefulStop return during the force flushes); it has
+      its own done channel that the loop also waits for. Test
+      `hydra.TestSummonRacingGracefulStop_CreationEndingBeforeSecondPassIsClosed` (hooks `afterFirstClosePass` /
+      `beforeCreationsClosePass`, nil in production).
+- [x] 6.26 (review of 6.14) `Set` and `Uint32SlicePush` answered `ErrLiveTreasureKeepsChanging` with
+      `codes.Aborted`, which the Go SDK maps to `ErrorShuttingDown`. Now `codes.ResourceExhausted` (server-only
+      change): the SDK client's retry policy retries it with backoff, the request is safe to repeat (`Set` writes
+      the same values again, a push skips values already in the slice), and if every retry fails the SDK
+      reports `ErrCodeUnknown` with the server message. The message names the key and what the request already
+      wrote (`Set`: the keys and swamps before it). Test `TestGateway_LiveTreasureKeepsChanging_IsNotAShutdown`
+      (the guard helper replaced through the package variable `guardLiveTreasure`).
+- [x] 6.27 (review of 6.19) All value types shared one index pair (`valueBeaconASC/DESC` + `valueBeaconType`):
+      `findInValueBeacon` and `GetBeacon` callers (the matching shift) read the pair after `buildBeacon`
+      returned, outside `beaconBuildMu`, so a concurrent read with another value type could re-sort it under them,
+      and inserts were sorted by the type read last. Fix: one lazily created pair per value type
+      (`valueIndexes`, an `atomic.Pointer` per type; a type nobody reads by costs nothing), each built and kept
+      up only once read; the type switch is gone. Tests `TestValueIndexes_EachTypeKeepsItsOrder` (an int64 index
+      held across a string read keeps its order, writes interleaved with reads of both types) and
+      `TestValueIndexes_ConcurrentReadersOfTwoTypes` (-race).
 - [ ] 6.5 Stress / soak test "to exhaustion": randomized concurrent workload (set, delete, shifts with and without
       cap, uint32 push/delete, increments, idle close, explicit destroy, reload, zero and buffered write intervals,
       in-memory) checked against a model; long runs with -race; no lost acknowledged write, no resurrected delete,
@@ -352,7 +405,7 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       treasure and another write re-created the key wrote into the detached object and was lost (`Uint32SlicePush`
       racing an emptying `Uint32SliceDelete` plus a second push; repro `TestGateway_Stress_PushRacingEmptyingSliceDelete`).
       Fix: `swamp.GuardLiveTreasure` takes the guard and checks that `CreateTreasure` still returns the same object,
-      retrying with the live one (bounded, `Aborted` after 1000 attempts). Used by every get-or-create + guard + save
+      retrying with the live one (bounded, `Aborted` after 1000 attempts; `ResourceExhausted` since 6.26). Used by every get-or-create + guard + save
       path: gateway `Set` and `Uint32SlicePush`, the swamp `Increment*` functions (all ten), `PatchFields`. Checked and
       not affected: `Uint32SliceDelete` (re-checks since 6b64e3c), `deleteKeyKeepSwamp` (retries), `PatchExpired`
       (a detached treasure is void, reported KEY_NOT_FOUND, never saved), the shift / `CloneAndDelete*` paths (guarded
@@ -418,3 +471,6 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-04 | 6.19: incremental value maintenance uses the build's comparator | Also re-files a value / `ModifiedAt` / `CreatedAt` change of an existing key, re-sorts the shared value pair when a read asks for another value type, and lets `GetBeacon` serve every value type | With the comparator alone the index still went out of order on every update (int64 too), and the recorded type would have kept a stale order for a second value type. Cost: a value update on a swamp whose value index is built now sorts that index (as inserts always did). A treasure whose content is not of the index type (void, other type) sorts the same in both paths, as before: the int64 sort refuses the whole index, the other comparators treat it as equal to every value (not changed, see "Open for a later release"). |
 | 2026-12-04 | 6.20: one rule for a non-matching value in every value comparator | Plus the 22 hand-written comparators replaced by one generic `sortByValue` (values read once per sort, stable, `cmp.Less`) | The old comparators differed (int64 refused, the others returned false both ways); one function is the only way they cannot drift again. Side effects: a float NaN now sorts first instead of breaking the order, and equal values keep their positions across incremental re-sorts. |
 | 2026-12-04 | 6.22: put the expiration re-file under `beaconBuildMu` | Also `deleteTreasureFromBeacons` | Same race class, found while checking the lock discipline: a delete between the build halves left the deleted key in the DESC half. Shift paths remove through the beacon itself and were not changed. |
+| 2026-12-04 | 6.23: re-file only when the sort key really changed (old key captured before the mutation), and make a one-key re-file cheap (remove + binary-searched insert), also for inserts | The entry is checked against its neighbours (`beacon.InOrder`); a save that keeps the key costs no sort, one that breaks the order sorts that index whole (as 6.19 did), inserts sort as on `main` | The callers mutate the live object the indexes hold before `Save`, so `SaveFunction` never sees the old key (capturing it would mean a snapshot in every setter); an entry whose neighbours still bracket it is in order whatever its old key was. The binary-searched insert was implemented and dropped: it relies on the rest of the slice being sorted by current keys, which a concurrent writer's not yet saved change breaks, and it can then misplace an entry permanently (example in 6.23). Making it safe needs the filed sort key stored per entry (memory per index entry, every beacon removal path touched): a follow-up if a real key change on a large built index proves too slow. Ties: a full stable sort as before. |
+| 2026-12-04 | 6.26: a code the SDK does not treat as shutdown and a client can retry | `codes.ResourceExhausted`, no SDK change | `Unavailable` is the shutdown answer (SDK: `ErrCodeConnectionError`), `Internal` reads as a database error; `ResourceExhausted` is in the client retry policy and maps to no shutdown code. A final failure is `ErrCodeUnknown` with the message; a dedicated SDK code would need an SDK release, not worth it for a conflict that needs 1000 consecutive replacements of one key. |
+| 2026-12-04 | 6.27: one value index pair per requested type | As planned; an unknown beacon type now gets an error from `findInValueBeacon` (it used to build the shared pair with a key sort) | A per-type slot needs a valid type; the gateway only passes the proto index types. |
