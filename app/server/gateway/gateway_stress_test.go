@@ -1926,8 +1926,9 @@ func (h *stressHarness) verifyAll() {
 // only key of the swamp. The delete empties the swamp and calls
 // DestroyIfEmpty; the Set lands while it drains the vigils, so the swamp is
 // closed instead of destroyed. For a persisted swamp the close flushes the
-// write. An in-memory swamp loses its content on close, so the acknowledged
-// write is gone (the next Get finds no swamp).
+// write. An in-memory swamp lost its content on that close, so the
+// acknowledged write was gone (the next Get found no swamp); DestroyIfEmpty
+// now aborts the teardown of an in-memory swamp that is no longer empty.
 func TestGateway_Stress_WriteRacingEmptyingDelete(t *testing.T) {
 	for _, tc := range []struct {
 		label    string
@@ -1939,9 +1940,6 @@ func TestGateway_Stress_WriteRacingEmptyingDelete(t *testing.T) {
 		{"buffered-write-interval", false, 1},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			if tc.inMemory && os.Getenv("HYDRAIDE_STRESS_REPRO") != "1" {
-				t.Skip("repro: in-memory swamp loses a write that races an emptying delete (DestroyIfEmpty closes it, close drops in-memory content)")
-			}
 			t.Setenv("HYDRAIDE_ROOT_PATH", t.TempDir())
 			st := settings.New(3, 2000)
 			if err := st.SetEngine(settings.EngineV2); err != nil {

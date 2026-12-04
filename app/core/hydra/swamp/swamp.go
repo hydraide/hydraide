@@ -599,7 +599,10 @@ type Swamp interface {
 	// the swamp during the wait and is told the save succeeded; destroying
 	// then would delete that value with the files. When the swamp is no
 	// longer empty, DestroyIfEmpty closes it like Close (flush, no file
-	// deletion) instead, and the next summon loads it from disk.
+	// deletion) instead, and the next summon loads it from disk. An
+	// in-memory swamp would lose that write on close, so it is not torn down
+	// at all: the teardown is aborted, the instance stays alive and keeps
+	// serving (unless a Close asked for the teardown meanwhile).
 	//
 	// The caller must not hold a vigil (same rule as Destroy). If another
 	// teardown (Close, Destroy or DestroyIfEmpty) already owns the swamp, it
@@ -1056,6 +1059,16 @@ type swamp struct {
 	// explicit Destroy then waits for that teardown instead of running a
 	// second one next to it.
 	closeOwnsTeardown bool
+	// closeRequested is guarded by closeMutex; set by a Close that found
+	// another close path owning the teardown. DestroyIfEmpty then never
+	// aborts its teardown (abortTeardownIfWritten): the Close (GracefulStop,
+	// an explicit close) relies on that teardown to close the swamp.
+	closeRequested bool
+	// teardownAborted is guarded by closeMutex. DestroyIfEmpty closes it (and
+	// puts a new channel in its place) when it aborts its teardown of an
+	// in-memory swamp, so the callers waiting for that teardown wake up and
+	// find the instance alive again.
+	teardownAborted chan struct{}
 	// emptiedByDelete is 1 once a delete removed a treasure from this
 	// instance. A close that finds such a swamp empty removes its files
 	// instead of flushing them (see destroyIfEmptied).
@@ -1224,6 +1237,7 @@ func newSwamp(name name.Name, closeAfterIdle time.Duration, filesystemSettings *
 	}
 
 	s.goRoutineContext, s.goRoutineCancelFunction = context.WithCancel(context.Background())
+	s.teardownAborted = make(chan struct{})
 
 	s.keyBeaconASC = beacon.New()
 	s.keyBeaconASC.SetIsOrdered(true)
@@ -2157,24 +2171,54 @@ func (s *swamp) GetBeacon(beaconType BeaconType, order BeaconOrder) beacon.Beaco
 // WaitForGracefulClose this is a blocker function. Any thread can call this function to wait for the treasure to
 // be successfully closed. This function will return nil if the treasure is successfully closed. Otherwise, it will
 // return an error.
+//
+// It also returns nil when the swamp is not closing (any more): DestroyIfEmpty
+// aborts its teardown of an in-memory swamp that a racing write filled again,
+// and the instance then stays alive. The caller (SummonSwamp) looks the swamp
+// up again and gets the live instance.
 func (s *swamp) WaitForGracefulClose(ctx context.Context) error {
 
-	// if the swamp is not closing yet, we can not wait for the swamp to be closed
-	if atomic.LoadInt32(&s.closing) == 0 {
-		return errors.New("swamp is not closing yet")
+	aborted, closing := s.teardownWaitChannel()
+	if !closing {
+		return nil
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			// tha main context is done, we can not wait for the swamp to be closed
-			return errors.New("context is done")
-		case <-s.goRoutineContext.Done():
-			// the swamp is closed successfully
-			return nil
-		}
+	select {
+	case <-ctx.Done():
+		// tha main context is done, we can not wait for the swamp to be closed
+		return errors.New("context is done")
+	case <-s.goRoutineContext.Done():
+		// the swamp is closed successfully
+		return nil
+	case <-aborted:
+		// the teardown was aborted, the instance is alive again
+		return nil
 	}
 
+}
+
+// teardownWaitChannel returns the channel that is closed if the current
+// teardown is aborted, and whether the swamp is closing at all. A caller that
+// waits for the teardown selects on it next to goRoutineContext.Done().
+func (s *swamp) teardownWaitChannel() (<-chan struct{}, bool) {
+	s.closeMutex.Lock()
+	defer s.closeMutex.Unlock()
+	return s.teardownAborted, atomic.LoadInt32(&s.closing) == 1
+}
+
+// waitForTeardownLocked waits for the teardown that owns this instance. The
+// caller holds closeMutex and has seen the teardown owned; the lock is
+// released for the wait and NOT re-taken. It reports true when the instance
+// was torn down and false when DestroyIfEmpty aborted the teardown.
+func (s *swamp) waitForTeardownLocked() bool {
+	aborted := s.teardownAborted
+	s.closeMutex.Unlock()
+	select {
+	case <-s.goRoutineContext.Done():
+		return true
+	case <-aborted:
+		return false
+	}
 }
 
 // CountTreasuresWaitingForWriter returns the number of treasures that are waiting for the writer to write them to the chroniclerInterface
@@ -2416,10 +2460,15 @@ func (s *swamp) ForceCompaction() error {
 // The manager uses this function to close the swamp only if there is a gracefulStop signal
 // DO NOT ADD TRANSACTION IF YOU CALL THIS FUNCTION, because the swamp can not be closed until the last transaction is released
 func (s *swamp) Close() {
-	if !s.markClosing() {
-		// somebody else already owns the teardown
+	s.closeMutex.Lock()
+	if !s.markClosingLocked() {
+		// Somebody else already owns the teardown. If that is DestroyIfEmpty,
+		// it must finish the close now instead of aborting it.
+		s.closeRequested = true
+		s.closeMutex.Unlock()
 		return
 	}
+	s.closeMutex.Unlock()
 	s.finishClose()
 }
 
@@ -2511,20 +2560,16 @@ func (s *swamp) drainVigilsForClose() bool {
 	}
 }
 
-// markClosing flips the swamp into the closing state and reports whether THIS
-// caller won the transition. Only the winner may run finishClose().
+// markClosingLocked flips the swamp into the closing state and reports whether
+// THIS caller won the transition. Only the winner may run finishClose(). The
+// caller holds closeMutex.
 //
 // The flip is the point of no return: from here on SummonSwamp hands nobody a
 // usable reference to this instance. It therefore has to be mutually exclusive
 // with IsClosing(), which is the summon side's "is this swamp still healthy?"
-// question — see the comment on IsClosing for why that matters.
-func (s *swamp) markClosing() bool {
-	s.closeMutex.Lock()
-	defer s.closeMutex.Unlock()
-	return s.markClosingLocked()
-}
-
-// markClosingLocked is markClosing for callers that already hold closeMutex.
+// question — see the comment on IsClosing for why that matters. The one
+// exception is DestroyIfEmpty of an in-memory swamp, which can abort its
+// teardown and reset the flag (abortTeardownIfWritten).
 func (s *swamp) markClosingLocked() bool {
 	if atomic.LoadInt32(&s.closing) == 1 {
 		// the swamp is already closing
@@ -2679,8 +2724,14 @@ func (s *swamp) Destroy() bool {
 		// files under the next instance. Wait for it and report whether it
 		// destroyed the swamp; if it flushed instead, the caller destroys a
 		// fresh instance.
-		s.closeMutex.Unlock()
-		<-s.goRoutineContext.Done()
+		//
+		// An aborted DestroyIfEmpty (an in-memory swamp a racing write
+		// filled again) leaves the instance alive: report false, and the
+		// caller's next summon gets this instance and destroys it.
+		if !s.waitForTeardownLocked() {
+			slog.Debug("Destroy: the teardown was aborted, destroy again", "swamp", swampName)
+			return false
+		}
 		s.closeMutex.Lock()
 		destroyed := s.destroyed
 		s.closeMutex.Unlock()
@@ -2695,6 +2746,9 @@ func (s *swamp) Destroy() bool {
 		return true
 	}
 	s.destroyed = true
+	// Set closing again under the lock: an aborted DestroyIfEmpty may have
+	// reset the store above before this caller took closeMutex.
+	atomic.StoreInt32(&s.closing, 1)
 	s.closeMutex.Unlock()
 
 	// StopSendingInformation/StopSendingEvents are pure atomic stores; they
@@ -2739,13 +2793,23 @@ func (s *swamp) DestroyIfEmpty() {
 	// closeMutex. From here on no summoner gets this instance and no new
 	// write vigil can stick (summonSwampForWrite re-checks IsClosing after
 	// its BeginVigil), so the vigils can only drain.
-	if !s.markClosing() {
+	s.closeMutex.Lock()
+	if !s.markClosingLocked() {
 		// Close, Destroy or another DestroyIfEmpty owns the teardown. Wait
 		// for it instead of returning at once, so the caller (a handler that
 		// emptied the swamp) returns only once this instance is gone and a
 		// following call sees the outcome. A close that owns it destroys the
-		// swamp if it is still empty (finishClose).
-		<-s.goRoutineContext.Done()
+		// swamp if it is still empty (finishClose). An aborted teardown
+		// leaves the instance alive and not empty, nothing to destroy.
+		s.waitForTeardownLocked()
+		return
+	}
+	s.closeMutex.Unlock()
+
+	// An in-memory swamp loses its content on close, so a write that landed
+	// while the vigils drained would be lost by the close below. Such a
+	// swamp is kept alive instead (abortTeardownIfWritten).
+	if atomic.LoadInt32(&s.inMemorySwamp) == 1 && s.drainVigilsForClose() && s.abortTeardownIfWritten() {
 		return
 	}
 
@@ -2753,6 +2817,45 @@ func (s *swamp) DestroyIfEmpty() {
 	// destroys the swamp if a delete emptied it and it is still empty; a
 	// write that landed meanwhile makes it flush instead.
 	s.finishClose()
+
+}
+
+// abortTeardownIfWritten runs in DestroyIfEmpty of an in-memory swamp after
+// the vigils drained. When a racing write made the swamp non-empty again, it
+// aborts the teardown and reports true: closing goes back to 0, the instance
+// stays in hydra's map and keeps serving (no closed event is sent), and the
+// callers waiting for the teardown (summoners, Destroy, another
+// DestroyIfEmpty) wake up through teardownAborted. A persisted swamp does not
+// need this: its close flushes the write and the next summon loads it.
+//
+// It does not abort when a Close asked for this teardown meanwhile
+// (GracefulStop, an explicit close) or the swamp is still empty; the teardown
+// then goes on in finishClose.
+func (s *swamp) abortTeardownIfWritten() bool {
+
+	// same lock order as destroyIfEmptied: s.mu, then closeMutex
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.beaconKey.Count() == 0 {
+		return false
+	}
+
+	s.closeMutex.Lock()
+	defer s.closeMutex.Unlock()
+
+	if s.closeRequested || s.destroyed {
+		return false
+	}
+
+	s.closeOwnsTeardown = false
+	atomic.StoreInt32(&s.closing, 0)
+	close(s.teardownAborted)
+	s.teardownAborted = make(chan struct{})
+
+	slog.Info("in-memory swamp is no longer empty, keeping it alive instead of destroying it",
+		"swamp", s.name.Get(), "treasures", s.beaconKey.Count())
+	return true
 
 }
 
