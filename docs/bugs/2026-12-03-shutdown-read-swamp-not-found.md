@@ -108,6 +108,24 @@ data as empty while the server was stopping.
   with the swamp name and path. Torn writes after a crash are still recovered as before; only damage
   that would leave the swamp empty and is not a torn last write is refused. An explicit `Destroy` of
   such a swamp also fails; remove or restore the file by hand.
+- **A write could be lost when a swamp closed under it (pre-existing, at least since `v2.1.1` to
+  `v3.19.11`):** a close only waited for the running calls when a delete had emptied the swamp. Any
+  other close flushed at once, so a write that took the swamp just before the close and saved
+  during the flush landed in the closed instance: acknowledged, never on disk. In practice this hit
+  the shutdown (a call that outlived the gRPC drain) and closes that run right after a call took
+  the swamp. Every close now waits for the running calls before its flush. During shutdown the
+  wait ends 30 s after the swamp shutdown starts; a call that still holds a swamp then is logged
+  with the swamp name, and the swamp is flushed anyway (everything saved so far is kept; only a
+  save that call makes afterwards is lost, as before).
+- **The count of running calls on a swamp could go below zero (pre-existing, at least since
+  `v2.1.1` to `v3.19.11`):** the expired shift, `ShiftByKeys` (since `v3.2.2`) and the matching
+  shift (since `v3.17.0`) released the caller's running-call mark inside the swamp when they
+  emptied it, and the handler released it again. From `v3.19.3` to `v3.19.10` a second emptying
+  call could drop another, still running write from the count while the first destroy waited for
+  it, so the destroy could delete that write with the files; in `v3.19.11` the extra release only
+  reached an instance that was already torn down. Each call now releases its mark exactly once (the
+  handler destroys the emptied swamp after its release), and the count never goes below zero; a
+  release without a matching start is logged with a stack trace.
 
 ## What users should do
 

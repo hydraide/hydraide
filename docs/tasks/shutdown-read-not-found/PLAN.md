@@ -115,9 +115,9 @@ Phase 1 left emptied swamps behind in `Uint32SliceDelete` to avoid this race; PÃ
   unreadable file (same on `main` via DeleteTreasure auto-destroy). Needs Load to report errors.
 - Empty `.hyd` files left by older versions are not cleaned up (needs a "loaded cleanly with 0 entries" signal).
 - `Close` of a swamp that no delete emptied does not wait for vigils; a writer holding a vigil across that
-  flush can lose its write (GracefulStop relies on gRPC draining first).
-- Vigil count can go negative (auto-destroy paths release twice); `SaveFunction` releases the caller's guard
-  on zero write interval swamps.
+  flush can lose its write (GracefulStop relies on gRPC draining first). Fixed in 6.2.
+- Vigil count can go negative (auto-destroy paths release twice): fixed in 6.3. Still open: `SaveFunction`
+  releases the caller's guard on zero write interval swamps.
 - SDK: `Uint32SliceIsValueExist` maps a missing key (InvalidArgument) to `ErrCodeUnknown`.
 
 ## Phase 3: verification
@@ -154,11 +154,20 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
       and no close/destroy path can delete it. Tests: unreadable file, corrupt file, truncated file.
       Done in 287e7de: `Chronicler.Load` returns `ErrSwampLoadFailed`, hydra uses `swamp.Open` and does not store
       the swamp, a chronicler whose load failed never writes, compacts or deletes the file.
-- [ ] 6.2 Every close path (`Close`, idle eviction, hydra GracefulStop) waits for active vigils before the flush,
+- [x] 6.2 Every close path (`Close`, idle eviction, hydra GracefulStop) waits for active vigils before the flush,
       not only for emptied swamps, without a new deadlock or an unbounded shutdown. Test: a write holding a vigil
       across a close is not lost.
-- [ ] 6.3 Vigil accounting: no double `CeaseVigil` (auto-destroy paths release inside the swamp and again in the
+      Done: `finishClose` starts with `drainVigilsForClose` for every close path (no limit, loud log after 10 s);
+      GracefulStop closes through `CloseWithVigilDeadline` (start + 30 s, also reaches a close that already runs),
+      after which the swamp is flushed anyway with a loud log. Tests `TestClose_KeepsWriteOfVigilHolder`,
+      `hydra.TestGracefulStop_KeepsWriteOfVigilHolder`, `TestCloseWithVigilDeadline_*`; idle eviction see 6.3.
+- [x] 6.3 Vigil accounting: no double `CeaseVigil` (auto-destroy paths release inside the swamp and again in the
       handler), count can never go negative; a negative count could hide a live writer from a destroy. Test.
+      Done: the swamp never releases the caller's vigil and never destroys itself inside `DeleteTreasure` /
+      `CloneAndDelete*`; the gateway shift handlers release their (now idempotent) vigil and call `DestroyIfEmpty`
+      (`destroyEmptiedAfterRelease`), as `Delete` and `Uint32SliceDelete` already did. `CeaseVigil` never goes
+      below zero (logs the first underflow with a stack). Tests `vigil.TestExtraCeaseDoesNotHideNextVigil`,
+      `TestIdleClose_ExtraReleaseDoesNotHideLiveWriter`, `gateway.TestGateway_EveryPathReleasesItsVigilOnce`.
 - [x] 6.4 Go SDK: `Uint32SliceIsValueExist` maps `InvalidArgument` (missing key) like `Uint32SliceSize` does;
       audit every SDK call's status-code switch for the same gaps (Unavailable/Internal/FailedPrecondition/
       InvalidArgument) and fix them. Tests.
@@ -184,3 +193,7 @@ Branch `fix/load-close-vigil-hardening`. Server v3.19.12 + Go SDK patch release,
 | 2026-12-03 | 1b.8: a stale `Destroy` returns `false` | It returns whether the close path destroyed the swamp: `true` when the close found it emptied and destroyed it, `false` when it flushed | Returning `false` after a destroy would make the gateway summon a new empty swamp only to destroy it again. Also supersedes the 1b.2 row: an explicit `Destroy` that arrives while `DestroyIfEmpty` drains no longer takes the teardown over; it waits and reports the outcome. |
 | 2026-12-03 | 1b.9: every close that finds the swamp empty destroys it | Only a swamp emptied by a delete in this instance (`emptiedByDelete`); only those closes wait for the vigils | `Load` leaves a swamp empty when it cannot read its file (open or index error, logged only), so a count of 0 alone would let a close delete a file full of data. A never-written swamp and every swamp without a delete keep the old close (no file, no vigil wait). Pre-existing empty files (all keys deleted by an older version) are not removed. |
 | 2026-12-04 | 6.1: a partial load is fatal | Torn-write recovery kept: skipped damage is fatal only when no live entry is left and the damage is not a torn last block write (all zeros, or one block cut short at EOF). A swamp with live entries left after skipping damage still loads (file rewritten from the valid blocks), as since v3.19.9. V1 chunk files that read but do not decompress stay skipped; open/read errors are fatal | A crash during a block write is normal and must not lock the swamp; middle damage that keeps data was the intentional design of cbca836/fd3ff30. An explicit `Destroy` of an unreadable swamp now fails with `Internal` too (summon refuses); the file has to be removed by hand. |
+| 2026-12-04 | 6.2: when a vigil never drains during GracefulStop, proceed as the budget logic does | The close waits at most until GracefulStop start + 30 s (`gracefulStopVigilWait`), logs the swamp name and the active count, and then flushes as every close did before; the budget logic is unchanged | Blocking the close worker until the budget runs out would leave that swamp unflushed at exit, losing every buffered write of it, not only the stuck writer's. Flushing after the bound loses at most a save the stuck holder makes after the flush (the pre-6.2 behaviour). An emptied swamp is flushed, not destroyed, in that case. Idle eviction and plain `Close` wait without a limit (like `Destroy`), with a loud log after 10 s. |
+| 2026-12-04 | 6.2: test a write holding a vigil across an idle eviction | Covered by the 6.3 test `TestIdleClose_ExtraReleaseDoesNotHideLiveWriter` | The idle eviction decides only with no active vigil, under the `closeMutex` that `summonSwampForWrite`'s `IsClosing` check also takes, so a correctly counted writer can never hold a vigil across it. The only way across is a hidden vigil (negative count), which 6.3 fixes. |
+| 2026-12-04 | 6.3: every BeginVigil has exactly one CeaseVigil | Ownership model: the swamp never touches the caller's vigil; `DeleteTreasure` and `CloneAndDelete*` no longer destroy an emptied swamp, the caller does it after its release (`DestroyIfEmpty`). A direct swamp user that skips it leaves no file either: the next close of an instance a delete emptied destroys it. Existing swamp/hydra tests that relied on the in-swamp auto-destroy now call `CeaseVigil` + `DestroyIfEmpty` like the gateway | Destroying needs every vigil gone, so it cannot run inside a call whose caller holds a vigil; an idempotent per-call token would need an interface change to pass it into the swamp. The gateway outcome (destroyed when empty, closed with a flush when a write raced in) is unchanged. |
+| 2026-12-04 | 6.3: test that the old code hides a live writer | The extra release is made directly in the test (vigil and swamp level) | Since 1b.2 (`DestroyIfEmpty` waits for the teardown before returning), the handler's second release lands only on a torn-down instance, so through the gateway the negative count could no longer hide a live writer on v3.19.11; before v3.19.11 a second `Destroy` returned at once and the extra release could drop a live writer's vigil. The per-path gateway test fails on the old code for the shift paths (count -1); `Delete` and `Uint32SliceDelete` already released once and pass on the old code too (regression guards). |
