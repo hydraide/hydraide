@@ -46,6 +46,7 @@ type fakeService struct {
 	unlockFn                func() (*hydraidepbgo.UnlockResponse, error)
 	isSwampExist            func() (*hydraidepbgo.IsSwampExistResponse, error)
 	isKeyExist              func() (*hydraidepbgo.IsKeyExistResponse, error)
+	heartbeat               func() (*hydraidepbgo.HeartbeatResponse, error)
 
 	setCalls int
 }
@@ -93,6 +94,33 @@ func (f *fakeService) IsSwampExist(context.Context, *hydraidepbgo.IsSwampExistRe
 func (f *fakeService) IsKeyExist(context.Context, *hydraidepbgo.IsKeyExistRequest, ...grpc.CallOption) (*hydraidepbgo.IsKeyExistResponse, error) {
 	return f.isKeyExist()
 }
+
+func (f *fakeService) Heartbeat(context.Context, *hydraidepbgo.HeartbeatRequest, ...grpc.CallOption) (*hydraidepbgo.HeartbeatResponse, error) {
+	return f.heartbeat()
+}
+
+// multiClient routes each swamp (by full name) to its own fakeService, like
+// a deployment with several servers.
+type multiClient struct {
+	byName map[string]*fakeService
+}
+
+func (c *multiClient) Connect(bool) error { return nil }
+func (c *multiClient) CloseConnection()   {}
+func (c *multiClient) GetServiceClient(n name.Name) hydraidepbgo.HydraideServiceClient {
+	return c.byName[n.Get()]
+}
+func (c *multiClient) GetServiceClientAndHost(n name.Name) *client.ServiceClient {
+	return &client.ServiceClient{GrpcClient: c.byName[n.Get()], Host: n.Get()}
+}
+func (c *multiClient) GetUniqueServiceClients() []hydraidepbgo.HydraideServiceClient {
+	out := make([]hydraidepbgo.HydraideServiceClient, 0, len(c.byName))
+	for _, svc := range c.byName {
+		out = append(out, svc)
+	}
+	return out
+}
+func (c *multiClient) GetAllIslands() uint64 { return 100 }
 
 // fakeClient routes every swamp to one fakeService.
 type fakeClient struct {
@@ -535,4 +563,71 @@ func TestExistingMappingsUnchanged(t *testing.T) {
 		err = newFakeSDK(svc).CatalogRead(ctx, testSwamp(), "k", &statusCatalog{})
 		assert.Equal(t, want, GetErrorCode(err), "CatalogRead %s", code)
 	}
+}
+
+// ---------- DestroyBulk across servers ----------
+
+func bulkDone(destroyed, failed, received int64) func() (grpc.BidiStreamingClient[hydraidepbgo.DestroyBulkRequest, hydraidepbgo.DestroyBulkResponse], error) {
+	return func() (grpc.BidiStreamingClient[hydraidepbgo.DestroyBulkRequest, hydraidepbgo.DestroyBulkResponse], error) {
+		return &fakeBulkStream{recv: []func() (*hydraidepbgo.DestroyBulkResponse, error){
+			func() (*hydraidepbgo.DestroyBulkResponse, error) {
+				return &hydraidepbgo.DestroyBulkResponse{Destroyed: destroyed, Failed: failed, TotalReceived: received, Done: true}, nil
+			},
+		}}, nil
+	}
+}
+
+// A failure on any one server must surface, whatever order the servers are
+// read in: the totals used to be overwritten by each server's report, so a
+// clean server read last hid another server's failures.
+func TestDestroyBulk_FailureOnOneServerSurfaces(t *testing.T) {
+	one := name.New().Sanctuary("status").Realm("test").Swamp("one")
+	two := name.New().Sanctuary("status").Realm("test").Swamp("two")
+	three := name.New().Sanctuary("status").Realm("test").Swamp("three")
+
+	for run := 0; run < 20; run++ { // map order varies between runs
+		mc := &multiClient{byName: map[string]*fakeService{
+			one.Get():   {destroyBulk: bulkDone(0, 1, 1)},
+			two.Get():   {destroyBulk: bulkDone(1, 0, 1)},
+			three.Get(): {destroyBulk: bulkDone(1, 0, 1)},
+		}}
+		sdk := New(mc)
+
+		err := sdk.DestroyBulk(context.Background(), []name.Name{one, two, three}, nil)
+		require.Error(t, err, "run %d", run)
+		assert.Equal(t, ErrCodeInternalDatabaseError, GetErrorCode(err))
+		assert.Contains(t, GetErrorMessage(err), "1 failures out of 3 targets")
+	}
+}
+
+func TestDestroyBulk_AllServersCleanIsSuccess(t *testing.T) {
+	one := name.New().Sanctuary("status").Realm("test").Swamp("one")
+	two := name.New().Sanctuary("status").Realm("test").Swamp("two")
+	mc := &multiClient{byName: map[string]*fakeService{
+		one.Get(): {destroyBulk: bulkDone(1, 0, 1)},
+		two.Get(): {destroyBulk: bulkDone(1, 0, 1)},
+	}}
+	require.NoError(t, New(mc).DestroyBulk(context.Background(), []name.Name{one, two}, nil))
+}
+
+// ---------- Heartbeat ----------
+
+// A server that is down (Unavailable) makes Heartbeat return a connection
+// error the caller can classify; the aggregated message stays.
+func TestHeartbeat_UnavailableIsConnectionError(t *testing.T) {
+	svc := &fakeService{heartbeat: func() (*hydraidepbgo.HeartbeatResponse, error) {
+		return nil, grpcErr(codes.Unavailable)
+	}}
+	err := newFakeSDK(svc).Heartbeat(context.Background())
+	require.Error(t, err)
+	assert.True(t, IsConnectionError(err))
+	assert.Contains(t, GetErrorMessage(err), "one or many servers are not reachable")
+	assert.Contains(t, GetErrorMessage(err), "server says Unavailable")
+}
+
+func TestHeartbeat_AllReachableIsNil(t *testing.T) {
+	svc := &fakeService{heartbeat: func() (*hydraidepbgo.HeartbeatResponse, error) {
+		return &hydraidepbgo.HeartbeatResponse{Pong: "pong"}, nil
+	}}
+	require.NoError(t, newFakeSDK(svc).Heartbeat(context.Background()))
 }

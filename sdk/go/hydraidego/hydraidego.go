@@ -1106,6 +1106,7 @@ func (h *hydraidego) Heartbeat(ctx context.Context) error {
 
 	// Collect any errors encountered during heartbeat checks.
 	allErrors := make([]string, 0)
+	var firstErr error
 
 	// Iterate through each server and perform a heartbeat ping.
 	for _, serviceClient := range serviceClients {
@@ -1116,12 +1117,17 @@ func (h *hydraidego) Heartbeat(ctx context.Context) error {
 		// If an error occurred, add it to the collection.
 		if err != nil {
 			allErrors = append(allErrors, fmt.Sprintf("error: %v", err))
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 
-	// If any servers failed to respond, return a formatted error containing all issues.
+	// If any servers failed to respond, return a formatted error containing all
+	// issues. Its code comes from the first failure (e.g. Unavailable maps to
+	// ErrCodeConnectionError), so callers can classify it like any SDK error.
 	if len(allErrors) > 0 {
-		return fmt.Errorf("one or many servers are not reachable: %v", allErrors)
+		return NewError(GetErrorCode(statusToError(firstErr)), fmt.Sprintf("one or many servers are not reachable: %v", allErrors))
 	}
 
 	// All servers responded successfully — return nil to indicate success.
@@ -4344,7 +4350,10 @@ func (h *hydraidego) DestroyBulk(ctx context.Context, swampNames []name.Name, pr
 		// the stream (a shutdown refusal, an Internal error, a stream closed
 		// without the report) is a failure: breaking out silently used to
 		// report a bulk destroy that never ran as a success.
+		// Each report carries this server's running counts; the last one
+		// (Done) is its final tally, added to the totals below.
 		gotDone := false
+		var serverDestroyed, serverFailed, serverReceived int64
 		for {
 			resp, err := stream.Recv()
 			if err == io.EOF {
@@ -4353,9 +4362,7 @@ func (h *hydraidego) DestroyBulk(ctx context.Context, swampNames []name.Name, pr
 			if err != nil {
 				return lifecycleStatusError(err, fmt.Sprintf("DestroyBulk stream failed: %v", err))
 			}
-			totalDestroyed = totalDestroyed - totalDestroyed + resp.Destroyed // per-server counts reset
-			totalFailed = totalFailed - totalFailed + resp.Failed
-			totalReceived = totalReceived - totalReceived + resp.TotalReceived
+			serverDestroyed, serverFailed, serverReceived = resp.Destroyed, resp.Failed, resp.TotalReceived
 			if progressFn != nil {
 				progressFn(resp.Destroyed, resp.Failed, resp.TotalReceived)
 			}
@@ -4367,6 +4374,11 @@ func (h *hydraidego) DestroyBulk(ctx context.Context, swampNames []name.Name, pr
 		if !gotDone {
 			return NewError(ErrCodeInternalDatabaseError, "DestroyBulk stream ended without a final report")
 		}
+		// Sum across servers: overwriting let a later server's clean tally
+		// hide an earlier server's failures.
+		totalDestroyed += serverDestroyed
+		totalFailed += serverFailed
+		totalReceived += serverReceived
 	}
 
 	if totalFailed > 0 {
