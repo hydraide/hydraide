@@ -1924,8 +1924,9 @@ func (h *stressHarness) verifyAll() {
 // only key of the swamp. The delete empties the swamp and calls
 // DestroyIfEmpty; the Set lands while it drains the vigils, so the swamp is
 // closed instead of destroyed. For a persisted swamp the close flushes the
-// write. An in-memory swamp loses its content on close, so the acknowledged
-// write is gone (the next Get finds no swamp).
+// write. An in-memory swamp lost its content on that close, so the
+// acknowledged write was gone (the next Get found no swamp); DestroyIfEmpty
+// now aborts the teardown of an in-memory swamp that is no longer empty.
 func TestGateway_Stress_WriteRacingEmptyingDelete(t *testing.T) {
 	for _, tc := range []struct {
 		label    string
@@ -1937,9 +1938,6 @@ func TestGateway_Stress_WriteRacingEmptyingDelete(t *testing.T) {
 		{"buffered-write-interval", false, 1},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			if tc.inMemory && os.Getenv("HYDRAIDE_STRESS_REPRO") != "1" {
-				t.Skip("repro: in-memory swamp loses a write that races an emptying delete (DestroyIfEmpty closes it, close drops in-memory content)")
-			}
 			t.Setenv("HYDRAIDE_ROOT_PATH", t.TempDir())
 			st := settings.New(3, 2000)
 			if err := st.SetEngine(settings.EngineV2); err != nil {
@@ -2116,16 +2114,15 @@ func TestGateway_Stress_ZeroCounterKeepsItsTypeAfterReload(t *testing.T) {
 // different values race a Uint32SliceDelete that empties the slice and
 // deletes the key. Every value pushed with success must be in the slice.
 //
-// Suspected cause: Uint32SlicePush takes the treasure from CreateTreasure and
-// then waits for its guard without checking that the object is still the live
-// one (Uint32SliceDelete does check). When the delete removes the key while
-// one push waits, the other push re-creates the key with a new object; the
-// waiting push then writes into the detached old object, whose Save finds the
-// key taken by the new object, so its value never reaches the live slice.
+// Cause: Uint32SlicePush took the treasure from CreateTreasure and then
+// waited for its guard without checking that the object was still the live
+// one. When the delete removed the key while one push waited, the other push
+// re-created the key with a new object; the waiting push then wrote into the
+// detached old object, whose Save found the key taken by the new object, so
+// its value never reached the live slice. Fixed by swamp.GuardLiveTreasure;
+// TestGateway_Uint32SlicePush_DetachedTreasureKeepsPush is the deterministic
+// version.
 func TestGateway_Stress_PushRacingEmptyingSliceDelete(t *testing.T) {
-	if os.Getenv("HYDRAIDE_STRESS_REPRO") != "1" {
-		t.Skip("repro: a Uint32SlicePush racing an emptying Uint32SliceDelete and a second push loses its value")
-	}
 	for _, wi := range []int64{1, 0} {
 		t.Run(fmt.Sprintf("write-interval-%d", wi), func(t *testing.T) {
 			rig := newUint32DeleteRig(t, "push-race", wi)

@@ -138,6 +138,22 @@ data as empty while the server was stopping.
   shutdown, since `v3.12.0` at the start of the server stop, to `v3.19.11`):** dropping the event
   and info subscribers replaced the subscriber maps while running calls read them. The maps are
   now cleared in place.
+- **A write racing a delete and a re-create of the same key could be lost (pre-existing, at least
+  since `v2.1.1` to `v3.19.11`; `PatchTreasures` since `v3.11.0`):** a write looks the key's
+  treasure up and then waits for its lock. When another call deleted the key meanwhile (for example
+  a `Uint32SliceDelete` that removed the last values) and a third call created the key again, the
+  waiting write changed the old, already removed treasure: a `Uint32SlicePush` or an increment was
+  missing from the stored value, a `Set` answered with success but the other call's value stayed,
+  and a `PatchTreasures` without create answered `KEY_NOT_FOUND` for an existing key. Affected:
+  `Set`, `Uint32SlicePush`, every `Increment*`, `PatchTreasures`. The write now checks, once it
+  holds the lock, that the treasure is still the stored one, and otherwise starts over with the
+  stored one.
+- **An in-memory swamp could lose a write that raced a delete of its last key (pre-existing, at
+  least since `v2.1.1` to `v3.19.11`):** the delete removes the emptied swamp. A write that started
+  just before could land while it waited for the running calls; until `v3.19.10` the swamp was
+  destroyed anyway, and in `v3.19.11` it was closed instead, which keeps the write for a swamp on
+  disk but drops the whole content of an in-memory swamp. An in-memory swamp that is no longer
+  empty is now not removed at all: it stays open and keeps the write.
 
 ## What users should do
 
